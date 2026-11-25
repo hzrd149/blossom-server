@@ -131,7 +131,8 @@ function BanUserForm(
   const [input, setInput] = useState(fixed ? safeNpub(fixed) ?? fixed : "");
   const [reason, setReason] = useState("");
   const [note, setNote] = useState("");
-  const [content, setContent] = useState<"keep" | "remove">("keep");
+  const [content, setContent] = useState<"keep" | "remove" | "ban">("ban");
+  const [scope, setScope] = useState<"unique" | "all">("unique");
   const pubkey = parsePubkeyInput(input);
   const ban = useMutation({
     mutationFn: () =>
@@ -140,14 +141,19 @@ function BanUserForm(
         reason: reason ? reason as BanCategory : null,
         note,
         content,
+        scope,
       }),
     onSuccess: (result) => {
       notify(
         content === "remove"
-          ? `User banned. Ownership removed from ${
-            plural(result.removedOwnership, "blob")
-          }; ${plural(result.deleted.length, "orphaned blob")} deleted.`
-          : "User banned. Existing content was kept.",
+          ? `User banned. ${
+            plural(result.deleted.length, "stored blob")
+          } deleted. Reports retained.`
+          : content === "ban"
+          ? `User banned. ${
+            plural(result.banned.length, "blob")
+          } taken offline; files and reports retained.`
+          : "User banned. Existing content was kept available.",
       );
       onBanned?.();
       close();
@@ -193,38 +199,51 @@ function BanUserForm(
           onChange={(e) => setNote(e.target.value)}
         />
       </Field>
-      <fieldset className="flex flex-col gap-2 text-sm">
-        <legend className="mb-1 text-base-content/70">Existing content</legend>
-        <label className="flex items-start gap-2">
-          <input
-            type="radio"
-            className="radio mt-0.5"
-            name="ban-content"
-            checked={content === "keep"}
-            onChange={() => setContent("keep")}
-          />
-          <span>
-            <strong>Keep</strong>{" "}
-            — existing blobs stay available. The user can no longer upload,
-            mirror, or report.
-          </span>
-        </label>
-        <label className="flex items-start gap-2">
-          <input
-            type="radio"
-            className="radio mt-0.5"
-            name="ban-content"
-            checked={content === "remove"}
-            onChange={() => setContent("remove")}
-          />
-          <span>
-            <strong>Remove</strong>{" "}
-            — removes this user's ownership from every blob. Only blobs left
-            with no other owner are deleted; blobs shared with other users stay
-            available for them. Removed content is not restored by unbanning.
-          </span>
-        </label>
-      </fieldset>
+      <Field
+        label="Existing content"
+        hint="The user cannot upload, mirror, or report regardless of the content action."
+      >
+        <select
+          className="select w-full"
+          value={content}
+          onChange={(event) => setContent(event.target.value as typeof content)}
+        >
+          <option value="keep">Keep — leave content available</option>
+          <option value="ban">Ban — retain files, take content offline</option>
+          <option value="remove">Remove — permanently delete content</option>
+        </select>
+      </Field>
+      {content !== "keep" && (
+        <Field
+          label="Ownership scope"
+          hint={scope === "all"
+            ? "Includes shared blobs: every owner loses access to affected content."
+            : "Shared blobs and thumbnails used by other owners are left available."}
+        >
+          <select
+            className="select w-full"
+            value={scope}
+            onChange={(event) => setScope(event.target.value as typeof scope)}
+          >
+            <option value="unique">Uniquely owned blobs</option>
+            <option value="all">All owned blobs (including shared)</option>
+          </select>
+        </Field>
+      )}
+      {content === "ban" && (
+        <p className="text-sm text-base-content/70">
+          Stored files, ownership, and reports are retained. Review, unban, or
+          delete files in Moderation → Banned blobs. Unbanning the user does not
+          lift blob bans. Public S3/CDN origins and existing cached copies must
+          be restricted or purged separately.
+        </p>
+      )}
+      {content === "remove" && (
+        <p className="text-sm text-error">
+          Selected files are permanently deleted for every owner. This cannot be
+          undone. Reports are retained.
+        </p>
+      )}
       <ErrorAlert error={ban.error} title="User was not banned" />
       <div className="modal-action mt-0">
         <button type="button" className="btn btn-ghost" onClick={close}>
@@ -271,9 +290,7 @@ export function banBlobMessage(result: BanBlobResultDto): string {
   const related = result.banned.length - 1;
   return `Blob banned${
     related > 0 ? ` with ${plural(related, "related blob")}` : ""
-  }. ${
-    plural(result.deleted.length, "stored blob")
-  } deleted. Reports retained.`;
+  }. Files and reports retained; content is offline.`;
 }
 
 function BanBlobForm(
@@ -359,10 +376,11 @@ function BanBlobForm(
         />
       </Field>
       <p className="text-sm text-base-content/80">
-        The blob is deleted for all owners, together with its optimized
-        derivative, original, and thumbnails, which are banned too. Reports are
-        retained. The hash can no longer be uploaded or mirrored. Unbanning does
-        not restore deleted files.
+        The blob is taken offline for all owners, together with its optimized
+        derivative, original, and thumbnails, which are banned too. Files and
+        reports are retained. Delete stored files explicitly in Moderation. The
+        hash can no longer be uploaded or mirrored. Public S3/CDN origins and
+        existing cached copies must be restricted or purged separately.
       </p>
       <ErrorAlert error={ban.error} title="Blob was not banned" />
       <div className="modal-action mt-0">

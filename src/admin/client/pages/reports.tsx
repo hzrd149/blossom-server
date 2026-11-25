@@ -140,12 +140,10 @@ export function ReportsPage() {
   ): Promise<string> => {
     const blobs = onePerBlob(reports);
     const done = new Set<string>();
-    let deleted = 0;
     try {
       for (const report of blobs) {
-        const result = await adminApi.banReportedBlob(report.id, input);
+        await adminApi.banReportedBlob(report.id, input);
         done.add(report.blob);
-        deleted += result.deleted.length;
       }
     } catch (err) {
       // Keep the failed and unprocessed rows selected so the action can be retried.
@@ -164,9 +162,9 @@ export function ReportsPage() {
       );
     }
     setSelected(new Set());
-    return `${plural(blobs.length, "blob")} banned. ${
-      plural(deleted, "stored blob")
-    } deleted. Reports retained.`;
+    return `${
+      plural(blobs.length, "blob")
+    } banned and taken offline. Files and reports retained.`;
   };
   const sharedCategory = (reports: ReportItem[]): BanCategory => {
     const categories = new Set(reports.map((r) => categoryForReport(r.type)));

@@ -2,11 +2,13 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { type Client, createClient } from "@libsql/client";
 import { runMigrations } from "../../src/db/client.ts";
-import { insertBlob, insertBlobRecord, insertMediaDerivative, insertMediaThumbnail } from "../../src/db/blobs.ts";
+import { insertBlob, insertBlobRecord, insertMediaDerivative, insertMediaThumbnail, listBlobsByPubkey } from "../../src/db/blobs.ts";
 import { insertReport, listAllReports } from "../../src/db/reports.ts";
 import { dismissReport } from "../../src/db/admin.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
 import { ModerationInputError, ModerationService } from "../../src/moderation/service.ts";
+import { BanPubkeyBodySchema } from "../../src/admin/contracts/moderation.ts";
+import { pruneStorage } from "../../src/prune/prune.ts";
 
 const P1 = "1".repeat(64);
 const P2 = "2".repeat(64);
@@ -50,11 +52,93 @@ async function exists(ctx: Ctx, sha256: string): Promise<{ row: boolean; file: b
 
 const page = { page: 1, pageSize: 50 };
 
+Deno.test("pubkey ban API defaults to ban uniquely owned content and validates both controls", () => {
+  const parsed = BanPubkeyBodySchema.parse({ pubkey: P1 });
+  assertEquals([parsed.content, parsed.scope], ["ban", "unique"]);
+  assertEquals(BanPubkeyBodySchema.safeParse({ pubkey: P1, content: "nope" }).success, false);
+  assertEquals(BanPubkeyBodySchema.safeParse({ pubkey: P1, scope: "nope" }).success, false);
+});
+
+for (const content of ["keep", "ban", "remove"] as const) {
+  for (const scope of ["unique", "all"] as const) {
+    Deno.test(`pubkey ban content=${content} scope=${scope} preserves out-of-scope content and reports`, async () => {
+      await withService(async (ctx) => {
+        await store(ctx, h(1), [P1]);
+        await store(ctx, h(2), [P1, P2]);
+        await store(ctx, h(3), [P2]);
+        await store(ctx, h(4), []);
+        await insertMediaThumbnail(ctx.db, h(1), h(4));
+        await insertReport(ctx.db, { event_id: h(100), reporter: P2, blob: h(1), type: "spam", content: "Evidence", created: 1 });
+        const reports = await listAllReports(ctx.db);
+        const result = await ctx.service.banPubkey({ pubkey: P1, content, scope });
+        const affected = content === "keep" ? [] : scope === "all" ? [h(1), h(2), h(4)] : [h(1), h(4)];
+        assertEquals(result.banned.sort(), content === "ban" ? affected : []);
+        assertEquals(result.deleted.sort(), content === "remove" ? affected : []);
+        for (const hash of [h(1), h(2), h(3), h(4)]) {
+          const kept = content !== "remove" || !affected.includes(hash);
+          assertEquals(await exists(ctx, hash), { row: kept, file: kept });
+          assertEquals(await ctx.service.isHashBanned(hash), content === "ban" && affected.includes(hash));
+        }
+        assertEquals(await listAllReports(ctx.db), reports);
+        if (content !== "remove") {
+          assertEquals(Number((await ctx.db.execute("SELECT COUNT(*) FROM owners")).rows[0][0]), 4);
+        }
+      });
+    });
+  }
+}
+
+Deno.test("default user ban retains unique blobs and thumbnails through prune and restart until cleanup", async () => {
+  await withService(async (ctx) => {
+    await store(ctx, h(1), [P1]);
+    await store(ctx, h(2), [P1, P2]);
+    await store(ctx, h(3), []);
+    await insertMediaThumbnail(ctx.db, h(1), h(3));
+    const result = await ctx.service.banPubkey({ pubkey: P1 });
+    assertEquals(result.banned.sort(), [h(1), h(3)]);
+    assertEquals((await listBlobsByPubkey(ctx.db, P1, { limit: 1 })).map((blob) => blob.sha256), [h(2)]);
+    assertEquals((await ctx.service.getBannedBlob(h(1)))?.category, "other");
+    const fresh = new ModerationService(ctx.db, ctx.storage);
+    await fresh.init();
+    assert(await fresh.isHashBanned(h(1)));
+    await fresh.unbanPubkey(P1);
+    assert(await fresh.isHashBanned(h(1)), "unbanning the user must not lift hash bans");
+    await ctx.db.execute("DELETE FROM owners");
+    await pruneStorage(ctx.db, ctx.storage, [{ type: "*", expiration: "1 day" }], true);
+    assertEquals(await exists(ctx, h(1)), { row: true, file: true });
+    assertEquals(await exists(ctx, h(3)), { row: true, file: true });
+    assertEquals(await fresh.cleanupBannedContent(), 2);
+    assertEquals(await fresh.cleanupBannedContent(), 0);
+    assert(await fresh.isHashBanned(h(1)), "cleanup must preserve bans");
+    assertEquals(await exists(ctx, h(1)), { row: false, file: false });
+    assertEquals((await fresh.listBannedBlobs(page)).items.every((item) => !item.stored), true);
+  });
+});
+
+Deno.test("banned file cleanup preserves metadata on storage failures and retains reports", async () => {
+  await withService(async (ctx) => {
+    await store(ctx, h(1), [P1]);
+    await insertReport(ctx.db, { event_id: h(100), reporter: P2, blob: h(1), type: "spam", content: "", created: 1 });
+    const reports = await listAllReports(ctx.db);
+    await ctx.service.banBlob({ sha256: h(1), category: "spam" });
+    const original = ctx.storage.remove.bind(ctx.storage);
+    ctx.storage.remove = () => Promise.reject(new Error("storage unavailable"));
+    await assertRejects(() => ctx.service.deleteBannedContent(h(1)), Error, "storage unavailable");
+    assertEquals(await exists(ctx, h(1)), { row: true, file: true });
+    ctx.storage.remove = original;
+    assert(await ctx.service.deleteBannedContent(h(1)));
+    assertEquals(await exists(ctx, h(1)), { row: false, file: false });
+    assert(await ctx.service.isHashBanned(h(1)));
+    assertEquals(await listAllReports(ctx.db), reports);
+    assertEquals(await ctx.service.deleteBannedContent(h(2)), false);
+  });
+});
+
 Deno.test("pubkey ban with keep leaves content and persists across init", async () => {
   await withService(async (ctx) => {
     await store(ctx, h(1), [P1]);
     const result = await ctx.service.banPubkey({ pubkey: P1, reason: "spam", note: " noisy ", content: "keep" });
-    assertEquals(result, { pubkey: P1, removedOwnership: 0, deleted: [] });
+    assertEquals(result, { pubkey: P1, removedOwnership: 0, deleted: [], banned: [] });
     assert(ctx.service.isPubkeyBanned(P1));
     assertEquals(await exists(ctx, h(1)), { row: true, file: true });
     assertEquals((await ctx.service.getBannedPubkey(P1))?.note, "noisy");
@@ -70,20 +154,20 @@ Deno.test("pubkey ban with keep leaves content and persists across init", async 
   });
 });
 
-Deno.test("pubkey ban with remove drops ownership and deletes only orphaned blobs", async () => {
+Deno.test("pubkey ban with remove deletes only uniquely owned content by default", async () => {
   await withService(async (ctx) => {
     await store(ctx, h(1), [P1]);
     await store(ctx, h(2), [P1, P2]);
     await store(ctx, h(3), []);
     await insertMediaThumbnail(ctx.db, h(1), h(3));
     const result = await ctx.service.banPubkey({ pubkey: P1, content: "remove" });
-    assertEquals(result.removedOwnership, 2);
+    assertEquals(result.removedOwnership, 0);
     assertEquals(result.deleted.sort(), [h(1), h(3)]);
     assertEquals(await exists(ctx, h(1)), { row: false, file: false });
     assertEquals(await exists(ctx, h(3)), { row: false, file: false });
     assertEquals(await exists(ctx, h(2)), { row: true, file: true });
     const owners = (await ctx.db.execute({ sql: "SELECT pubkey FROM owners WHERE blob = ?", args: [h(2)] })).rows.map((r) => r[0]);
-    assertEquals(owners, [P2]);
+    assertEquals(owners, [P1, P2]);
   });
 });
 
@@ -101,11 +185,11 @@ Deno.test("blob ban cascades to original, derivative, and thumbnails, and retain
 
     const result = await ctx.service.banBlob({ sha256: optimized, category: "illegal", note: "csam report" });
     assertEquals(result.banned.sort(), [original, optimized, thumb].sort());
-    assertEquals(result.deleted.sort(), [optimized, thumb].sort());
+    assertEquals(result.deleted, []);
     assertEquals(result.reportsResolved, 0);
     assertEquals(await listAllReports(ctx.db), reports);
-    assertEquals(await exists(ctx, optimized), { row: false, file: false });
-    assertEquals(await exists(ctx, thumb), { row: false, file: false });
+    assertEquals(await exists(ctx, optimized), { row: true, file: true });
+    assertEquals(await exists(ctx, thumb), { row: true, file: true });
 
     for (const hash of [original, optimized, thumb]) {
       assert(await ctx.service.isHashBanned(hash));
@@ -118,7 +202,7 @@ Deno.test("blob ban cascades to original, derivative, and thumbnails, and retain
     await ctx.service.banBlob({ sha256: original, category: "malware" });
     const reban = await ctx.service.getBannedBlob(original);
     assertEquals([reban?.category, reban?.note], ["malware", "csam report"]);
-    assertEquals((await ctx.service.listBannedBlobs({ ...page, category: "malware" })).items.map((b) => b.sha256), [original]);
+    assertEquals((await ctx.service.listBannedBlobs({ ...page, category: "malware" })).items.map((b) => b.sha256).sort(), [original, optimized, thumb].sort());
     assertEquals((await ctx.service.listBannedBlobs({ ...page, q: "csam" })).total, 3);
 
     assert(await ctx.service.unbanBlob(optimized));
@@ -129,27 +213,42 @@ Deno.test("blob ban cascades to original, derivative, and thumbnails, and retain
   });
 });
 
-Deno.test("pubkey ban with remove keeps thumbnails still used by another stored blob or owner", async () => {
-  await withService(async (ctx) => {
-    // One thumbnail per parent. P1 owns X, Z, W; P2 owns Y and V.
-    const [parentX, parentY, parentZ, parentW, parentV] = [h(80), h(81), h(82), h(83), h(84)];
-    const [sharedThumb, ownThumb, ownedThumb, vThumb] = [h(85), h(86), h(87), h(88)];
-    for (const parent of [parentX, parentZ, parentW]) await store(ctx, parent, [P1]);
-    for (const parent of [parentY, parentV]) await store(ctx, parent, [P2]);
-    await store(ctx, sharedThumb, []);
-    await store(ctx, ownThumb, []);
-    await store(ctx, ownedThumb, [P2]);
-    // P1 also uploaded the bytes of V's thumbnail directly: not an orphan while V uses it.
-    await store(ctx, vThumb, [P1]);
-    await insertMediaThumbnail(ctx.db, parentX, sharedThumb);
-    await insertMediaThumbnail(ctx.db, parentY, sharedThumb);
-    await insertMediaThumbnail(ctx.db, parentZ, ownThumb);
-    await insertMediaThumbnail(ctx.db, parentW, ownedThumb);
-    await insertMediaThumbnail(ctx.db, parentV, vThumb);
+for (const content of ["ban", "remove"] as const) {
+  Deno.test(`pubkey ban with ${content} preserves thumbnails still used by another stored blob or owner`, async () => {
+    await withService(async (ctx) => {
+      // One thumbnail per parent. P1 owns X, Z, W; P2 owns Y and V.
+      const [parentX, parentY, parentZ, parentW, parentV] = [h(80), h(81), h(82), h(83), h(84)];
+      const [sharedThumb, ownThumb, ownedThumb, vThumb] = [h(85), h(86), h(87), h(88)];
+      for (const parent of [parentX, parentZ, parentW]) await store(ctx, parent, [P1]);
+      for (const parent of [parentY, parentV]) await store(ctx, parent, [P2]);
+      await store(ctx, sharedThumb, []);
+      await store(ctx, ownThumb, []);
+      await store(ctx, ownedThumb, [P2]);
+      // P1 also uploaded the bytes of V's thumbnail directly: not an orphan while V uses it.
+      await store(ctx, vThumb, [P1]);
+      await insertMediaThumbnail(ctx.db, parentX, sharedThumb);
+      await insertMediaThumbnail(ctx.db, parentY, sharedThumb);
+      await insertMediaThumbnail(ctx.db, parentZ, ownThumb);
+      await insertMediaThumbnail(ctx.db, parentW, ownedThumb);
+      await insertMediaThumbnail(ctx.db, parentV, vThumb);
 
-    const result = await ctx.service.banPubkey({ pubkey: P1, content: "remove" });
-    assertEquals(result.deleted.sort(), [parentX, parentZ, parentW, ownThumb].sort());
-    for (const kept of [sharedThumb, ownedThumb, vThumb, parentY, parentV]) assertEquals(await exists(ctx, kept), { row: true, file: true });
-    assertEquals(await exists(ctx, ownThumb), { row: false, file: false });
+      const result = await ctx.service.banPubkey({ pubkey: P1, content });
+      assertEquals((content === "remove" ? result.deleted : result.banned).sort(), [parentX, parentZ, parentW, ownThumb].sort());
+      for (const kept of [sharedThumb, ownedThumb, vThumb, parentY, parentV]) assertEquals(await exists(ctx, kept), { row: true, file: true });
+      for (const kept of [sharedThumb, ownedThumb, vThumb, parentY, parentV]) assertEquals(await ctx.service.isHashBanned(kept), false);
+      assertEquals(await exists(ctx, ownThumb), { row: content === "ban", file: content === "ban" });
+    });
+  });
+}
+
+Deno.test("pruning an unbanned parent retains its independently banned thumbnail", async () => {
+  await withService(async (ctx) => {
+    await store(ctx, h(1), [P1]);
+    await store(ctx, h(2), []);
+    await insertMediaThumbnail(ctx.db, h(1), h(2));
+    await ctx.service.banBlob({ sha256: h(2), category: "spam" });
+    await pruneStorage(ctx.db, ctx.storage, [{ type: "*", expiration: "1 day" }], true);
+    assertEquals(await exists(ctx, h(1)), { row: false, file: false });
+    assertEquals(await exists(ctx, h(2)), { row: true, file: true });
   });
 });

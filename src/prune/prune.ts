@@ -30,6 +30,7 @@ import {
 import { mimeToExt } from "../utils/mime.ts";
 import { getGoverningRuleIndex, parseDuration } from "./rules.ts";
 import type { OperationMetrics } from "../metrics/operations.ts";
+import { isBlobBanned } from "../db/moderation/bans.ts";
 
 export interface PruneResult {
   /** Total blobs removed (DB row + physical file) this run. */
@@ -152,7 +153,10 @@ export async function pruneStorage(
 
   /** Delete a blob plus its generated thumbnails (or only report them in a dry run). */
   const removeBlob = async (row: { sha256: string; size: number; type: string | null }, reason: PruneReason) => {
-    const thumbnails = await getMediaThumbnailsForParent(db, row.sha256);
+    const thumbnails = [];
+    for (const thumbnail of await getMediaThumbnailsForParent(db, row.sha256)) {
+      if (!(await isBlobBanned(db, thumbnail.sha256))) thumbnails.push(thumbnail);
+    }
     if (!dryRun) {
       // Keep all metadata (including thumbnail links) until storage cleanup succeeds,
       // so a later cycle can retry failures. Already-missing files are safe to retry.

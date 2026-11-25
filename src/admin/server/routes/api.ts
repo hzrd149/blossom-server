@@ -165,6 +165,11 @@ export function buildAdminApi(services: ManagementServices): Hono {
   });
   app.get("/bans/blobs", async (c) => c.json(await services.moderation.listBannedBlobs(BannedBlobsQuerySchema.parse(c.req.query()))));
   app.post("/bans/blobs", async (c) => c.json(await services.moderation.banBlob(await parseBody(c, BanBlobBodySchema))));
+  app.post("/bans/blobs/cleanup", async (c) => c.json({ success: true, deleted: await services.moderation.cleanupBannedContent() }));
+  app.delete("/bans/blobs/:sha256/content", async (c) => {
+    if (!(await services.moderation.deleteBannedContent(hashParam(c)))) return c.json<AdminApiError>({ error: "Blob is not banned" }, 404);
+    return c.json({ success: true });
+  });
   app.delete("/bans/blobs/:sha256", async (c) => {
     if (!(await services.moderation.unbanBlob(hashParam(c)))) return c.json<AdminApiError>({ error: "Blob is not banned" }, 404);
     return c.json({ success: true });

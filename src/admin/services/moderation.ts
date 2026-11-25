@@ -26,7 +26,9 @@ export function createModerationService(db: ManagementDatabase, runtime: ServerR
     /** A `q` that is a full npub or hex pubkey searches by its hex form. */
     listBannedPubkeys: (query: ModerationPageQuery): Promise<ModerationPage<BannedPubkeyDto>> =>
       moderation.listBannedPubkeys({ ...query, q: (query.q && normalizePubkey(query.q)) || query.q }),
-    async banPubkey(input: { pubkey: string; reason: BanCategory | null; note: string | null; content: "keep" | "remove" }): Promise<BanPubkeyResultDto> {
+    async banPubkey(
+      input: { pubkey: string; reason: BanCategory | null; note: string | null; content: "keep" | "remove" | "ban"; scope: "unique" | "all" },
+    ): Promise<BanPubkeyResultDto> {
       return await moderation.banPubkey(input);
     },
     unbanPubkey: (pubkey: string): Promise<boolean> => moderation.unbanPubkey(pubkey),
@@ -41,6 +43,8 @@ export function createModerationService(db: ManagementDatabase, runtime: ServerR
       return await moderation.banBlob(input);
     },
     unbanBlob: (sha256: string): Promise<boolean> => moderation.unbanBlob(sha256),
+    deleteBannedContent: (sha256: string): Promise<boolean> => moderation.deleteBannedContent(sha256),
+    cleanupBannedContent: (): Promise<number> => moderation.cleanupBannedContent(),
 
     /** Ban the blob of a report. Category: explicit, else the report type when it is a ban category, else "other". */
     async banReportedBlob(id: number, input: { category?: BanCategory; note: string | null }): Promise<BanBlobResultDto | null> {
@@ -52,7 +56,7 @@ export function createModerationService(db: ManagementDatabase, runtime: ServerR
 
     async blobStatus(sha256: string): Promise<BlobModerationStatus> {
       const [blob, ban] = await Promise.all([db.getBlob(sha256), moderation.getBannedBlob(sha256)]);
-      return { sha256, stored: blob !== null, ban };
+      return { sha256, stored: blob !== null, ban: ban ? { ...ban, stored: blob !== null } : null };
     },
   };
 }

@@ -184,7 +184,7 @@ export async function listBlobsByPubkey(
   },
 ): Promise<BlobRecord[]> {
   const limit = Math.min(opts.limit ?? 100, 1000);
-  const conditions: string[] = ["o.pubkey = ?"];
+  const conditions: string[] = ["o.pubkey = ?", "NOT EXISTS (SELECT 1 FROM banned_blobs ban WHERE ban.sha256 = b.sha256)"];
   const args: (string | number)[] = [pubkey];
 
   if (opts.type) {
@@ -374,7 +374,7 @@ export async function getBlobsForPrune(
   const timestamp = source === "accessed" ? "a.timestamp" : "b.uploaded";
   const tieBreaker = source === "accessed" ? "a.blob" : "b.sha256";
   const joinAccessed = source === "accessed" ? "JOIN accessed a ON a.blob = b.sha256" : "";
-  const conditions = [`${timestamp} < ?`];
+  const conditions = [`${timestamp} < ?`, "NOT EXISTS (SELECT 1 FROM banned_blobs ban WHERE ban.sha256 = b.sha256)"];
   const args: (string | number)[] = [cutoff];
 
   if (cursor) {
@@ -677,7 +677,8 @@ export async function getOwnerlessBlobCandidates(
   const rs = await db.execute({
     sql: `
       SELECT b.sha256, b.type,
-             NOT EXISTS (SELECT 1 FROM owners o WHERE o.blob = b.sha256)
+              NOT EXISTS (SELECT 1 FROM owners o WHERE o.blob = b.sha256)
+               AND NOT EXISTS (SELECT 1 FROM banned_blobs ban WHERE ban.sha256 = b.sha256)
               AND NOT EXISTS (SELECT 1 FROM media_thumbnails mt WHERE mt.thumbnail_sha256 = b.sha256) AS prunable,
               b.size
       FROM blobs b

@@ -19,6 +19,7 @@ import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
 import type { Config } from "../config/schema.ts";
 import { isActiveContentMime, mimeToExt } from "../utils/mime.ts";
+import { isBlobBanned } from "../db/moderation/bans.ts";
 
 const BLOB_PATH_RE = /^([0-9a-f]{64})(?:\.[a-z0-9]{1,10})*$/i;
 
@@ -60,6 +61,11 @@ export function buildBlobsRouter(
     if (!hash) {
       return next();
     }
+    // Must precede conditional responses, storage access, and public S3 redirects.
+    if (await isBlobBanned(db, hash)) {
+      ctx.header("Cache-Control", "no-store");
+      return errorResponse(ctx, 404, "Blob not found");
+    }
 
     // Optional auth enforcement for private blobs (config-gated, not implemented in v1)
     // BUD-11: servers MAY require auth for GET — we make it configurable
@@ -88,7 +94,7 @@ export function buildBlobsRouter(
       "Content-Type": mimeType,
       "Content-Length": String(blob.size),
       "Accept-Ranges": "bytes",
-      "Cache-Control": "public, max-age=31536000, immutable",
+      "Cache-Control": "public, no-cache",
       ETag: `"${hash}"`,
       "Last-Modified": new Date(blob.uploaded * 1000).toUTCString(),
       "X-Content-Type-Options": "nosniff",

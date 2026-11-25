@@ -134,6 +134,10 @@ export const adminApi = {
       `reports/${id}/ban-blob`,
       body,
     ),
+  cleanupBannedContent: () =>
+    request<{ success: true; deleted: number }>("POST", "bans/blobs/cleanup"),
+  deleteBannedContent: (sha256: string) =>
+    request<{ success: true }>("DELETE", `bans/blobs/${sha256}/content`),
 
   bannedPubkeys: (params: Partial<ModerationPageQuery>, signal: AbortSignal) =>
     get<ModerationPage<BannedPubkeyDto>>(

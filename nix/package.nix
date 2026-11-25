@@ -6,7 +6,7 @@
 let
   inherit (pkgs) lib;
 
-  adminBundleHash = "sha256-73lC1vWATnWilAmBQlMG9h35KsKhfqI7kSSzwm68GF4=";
+  adminBundleHash = "sha256-NWeO86gFczYmzthUElv96uUz+5uk15UXhLmQxj/vUEg=";
   adminBundle = (pkgs.buildDenoBundle {
     pname = "blossom-server-admin";
     inherit version src;

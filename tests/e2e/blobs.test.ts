@@ -251,6 +251,23 @@ Deno.test({
       assertEquals(missing.status, 404);
       assertEquals(missing.headers.get("location"), null);
       await missing.body?.cancel();
+      await db.execute({
+        sql: "INSERT INTO banned_blobs (sha256, category, note, created) VALUES (?, 'other', NULL, 1)",
+        args: [blobHash],
+      });
+      try {
+        s3.has = () => {
+          throw new Error("Banned downloads must not access S3");
+        };
+        for (const method of ["GET", "HEAD"]) {
+          const blocked = await router.request(`/${blobHash}.jpg`, { method, headers: { Range: "bytes=0-3", "If-None-Match": `"${blobHash}"` } });
+          assertEquals(blocked.status, 404);
+          assertEquals(blocked.headers.get("location"), null);
+          await blocked.body?.cancel();
+        }
+      } finally {
+        await db.execute({ sql: "DELETE FROM banned_blobs WHERE sha256 = ?", args: [blobHash] });
+      }
     }
   },
   ...testOpts,

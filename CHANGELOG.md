@@ -6,6 +6,8 @@
 
 - Retain admin reports after dismissal and blob removal, with status, availability, reporter, and owner filters, profile links to filtered views, and explicit
   cleanup for dismissed reports or missing blobs.
+- Default admin user bans to taking uniquely owned content offline, with independent keep/ban/remove and unique/all ownership controls, retained banned-file
+  cleanup in Moderation, and revalidated blob downloads so later bans block cached responses.
 
 ## 6.5.0 - 2026-11-21
 
