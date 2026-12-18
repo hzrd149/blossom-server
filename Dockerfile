@@ -11,7 +11,9 @@
 # image build so the runtime container serves known-good assets instead of
 # relying on startup-time bundling.
 # ─────────────────────────────────────────────────────────────────────────────
-FROM denoland/deno:debian
+# Pin to Deno 2.9.9 (V8 15.8.62.23) for the V8 JSON.parse() UAF fix (CVE-2026-143945)
+# and eMudhra intermediate CA distrust; keep the Debian (glibc) variant.
+FROM denoland/deno:debian-2.9.9
 
 WORKDIR /app
 
