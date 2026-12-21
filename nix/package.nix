@@ -55,12 +55,13 @@ let
       --minify
   '';
 
-  blossom-server = pkgs.buildDenoApplication {
+  blossom-server = lib.makeOverridable pkgs.buildDenoApplication {
     pname = "blossom-server";
     inherit version src;
 
     entrypoint = "main.ts";
-    denoDepsHash = "sha256-tBW9+6BfA1A0ZYwbdYsLJwx8jbNf7TjZnS4eAORTnxk=";
+    deno = pkgs.deno;
+    denoDepsHash = "sha256-VwV+WagVXen5iTNSWpJ3It0Owpd5lp2w4BPY1OUYgvE=";
     runtimeInputs = [ pkgs.ffmpeg ];
     runFlags = [
       "-P"

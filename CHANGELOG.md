@@ -8,7 +8,8 @@
   cleanup for dismissed reports or missing blobs.
 - Default admin user bans to taking uniquely owned content offline, with independent keep/ban/remove and unique/all ownership controls, retained banned-file
   cleanup in Moderation, and revalidated blob downloads so later bans block cached responses.
-- Pin the Docker and Nix runtimes to Deno 2.9.9 for the V8 JSON parser security fix ([#81](https://github.com/hzrd149/blossom-server/pull/81)).
+- Pin the Docker runtime to Deno 2.9.9 on Debian for the V8 JSON parser security fix ([#81](https://github.com/hzrd149/blossom-server/pull/81)).
+- Allow Nix users to override the Deno runtime through the `blossom-server` package.
 
 ## 6.5.0 - 2026-11-21
 
