@@ -1,5 +1,11 @@
 # blossom-server
 
+## 6.5.1 - 2026-12-21
+
+### Patch Changes
+
+- Pin the Docker runtime to Deno 2.9.9 on Debian for the V8 JSON parser security fix ([#81](https://github.com/hzrd149/blossom-server/pull/81)).
+
 ## 6.5.0 - 2026-11-21
 
 ### Minor Changes
