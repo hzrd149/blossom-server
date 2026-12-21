@@ -34,6 +34,10 @@ export interface BannedBlobRecord {
   created: number;
 }
 
+export interface ListedBannedBlobRecord extends BannedBlobRecord {
+  stored: boolean;
+}
+
 const IN_CHUNK = 400;
 
 function chunks<T>(items: readonly T[], size = IN_CHUNK): T[][] {
@@ -96,6 +100,37 @@ export async function listBannedPubkeys(db: Client, query: PageQuery): Promise<P
 /** Hashes of every blob the pubkey owns. */
 export async function listOwnedBlobHashes(db: Client, pubkey: string): Promise<string[]> {
   return (await db.execute({ sql: "SELECT blob FROM owners WHERE pubkey = ?", args: [pubkey] })).rows.map((row) => String(row[0]));
+}
+
+/** Select owned blobs and exclusively used generated thumbnails without affecting unrelated owners. */
+export async function listUserContentHashes(db: Client, pubkey: string, scope: "unique" | "all"): Promise<string[]> {
+  const rs = await db.execute({
+    sql: `WITH selected AS (
+      SELECT b.sha256 FROM blobs b JOIN owners o ON o.blob = b.sha256
+      WHERE o.pubkey = ? AND (? = 'all' OR (
+        NOT EXISTS (SELECT 1 FROM owners other WHERE other.blob = b.sha256 AND other.pubkey <> ?)
+        AND NOT EXISTS (
+          SELECT 1 FROM media_thumbnails mt JOIN owners other ON other.blob = mt.parent_sha256
+          WHERE mt.thumbnail_sha256 = b.sha256 AND other.pubkey <> ?
+        )
+      ))
+    )
+    SELECT sha256 FROM selected UNION
+    SELECT mt.thumbnail_sha256 FROM media_thumbnails mt JOIN selected s ON s.sha256 = mt.parent_sha256
+    WHERE NOT EXISTS (SELECT 1 FROM owners o WHERE o.blob = mt.thumbnail_sha256 AND o.pubkey <> ?)
+      AND NOT EXISTS (SELECT 1 FROM media_thumbnails other WHERE other.thumbnail_sha256 = mt.thumbnail_sha256
+        AND other.parent_sha256 NOT IN (SELECT sha256 FROM selected))`,
+    args: [pubkey, scope, pubkey, pubkey, pubkey],
+  });
+  return rs.rows.map((row) => String(row[0]));
+}
+
+export async function listStoredBannedHashes(db: Client, limit: number): Promise<string[]> {
+  const rs = await db.execute({
+    sql: "SELECT b.sha256 FROM banned_blobs b JOIN blobs s ON s.sha256 = b.sha256 ORDER BY b.sha256 LIMIT ?",
+    args: [limit],
+  });
+  return rs.rows.map((row) => String(row[0]));
 }
 
 /**
@@ -179,7 +214,7 @@ export async function deleteBannedBlob(db: Client, sha256: string): Promise<bool
   return rs.rowsAffected > 0;
 }
 
-export async function listBannedBlobs(db: Client, query: PageQuery & { category?: string }): Promise<Page<BannedBlobRecord>> {
+export async function listBannedBlobs(db: Client, query: PageQuery & { category?: string }): Promise<Page<ListedBannedBlobRecord>> {
   const q = query.q ?? "";
   const conditions = ["(instr(sha256, lower(?)) > 0 OR instr(lower(COALESCE(note, '')), lower(?)) > 0)"];
   const args: (string | number)[] = [q, q];
@@ -189,10 +224,19 @@ export async function listBannedBlobs(db: Client, query: PageQuery & { category?
   }
   const where = `WHERE ${conditions.join(" AND ")}`;
   const [rows, count] = await db.batch([
-    { sql: `SELECT * FROM banned_blobs ${where} ORDER BY created DESC, sha256 ASC LIMIT ? OFFSET ?`, args: [...args, query.pageSize, offset(query)] },
+    {
+      sql: `SELECT *, EXISTS (SELECT 1 FROM blobs s WHERE s.sha256 = banned_blobs.sha256) AS stored
+        FROM banned_blobs ${where} ORDER BY created DESC, sha256 ASC LIMIT ? OFFSET ?`,
+      args: [...args, query.pageSize, offset(query)],
+    },
     { sql: `SELECT COUNT(*) FROM banned_blobs ${where}`, args },
   ], "read");
-  return { items: rows.rows.map(bannedBlobRow), total: Number(count.rows[0][0]), page: query.page, pageSize: query.pageSize };
+  return {
+    items: rows.rows.map((r) => ({ ...bannedBlobRow(r), stored: Boolean(r.stored) })),
+    total: Number(count.rows[0][0]),
+    page: query.page,
+    pageSize: query.pageSize,
+  };
 }
 
 /**

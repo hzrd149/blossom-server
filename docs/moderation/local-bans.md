@@ -13,7 +13,7 @@ Local bans are always enabled. They require no configuration, no Nostr relays, a
 ## Terms
 
 - **Banned pubkey:** an uploader key that the server refuses to accept content or reports from.
-- **Banned blob:** a hash the server refuses to store. The file is deleted when the ban is created.
+- **Banned blob:** a hash the server refuses to serve or accept on upload/mirror. Existing files are retained offline until explicitly deleted.
 
 ## Pubkey bans
 
@@ -28,12 +28,20 @@ A pubkey ban records:
 
 When creating a pubkey ban, the administrator chooses what happens to existing content:
 
-- `keep` (default): existing blobs are not changed.
-- `remove`: the pubkey's ownership is removed from every blob it owns. Blobs left without owners are deleted, except blobs that are still the thumbnail of
-  another stored blob. Thumbnails of deleted blobs are deleted unless they have owners or belong to another stored blob. Blobs also owned by other pubkeys
-  remain for them. This is ownership-only removal, unlike the legacy "delete user content" action, which force-deletes shared blobs.
+- `keep`: existing blobs remain available.
+- `ban` (default): affected blobs are banned, retaining files, ownership, and reports. They are hidden from downloads and public lists and excluded from
+  pruning.
+- `remove`: affected files and blob records are permanently deleted, not merely disassociated from the user. Reports are retained.
 
-Removing a pubkey ban restores the ability to upload. It does not restore removed content.
+The independent `scope` is `unique` (default) or `all`:
+
+- `unique`: only blobs with no other owner are affected. Thumbnails used by other owners' stored content are preserved.
+- `all`: every blob owned by the user is affected, including shared blobs, for **all owners**.
+
+Exclusively used generated thumbnails follow affected parent blobs. Thumbnails owned by others or used by unrelated parents are preserved unless explicitly
+included as owned blobs in `all` scope. Scope has no effect on `keep`.
+
+Removing a pubkey ban restores the ability to upload. It does not lift blob bans or restore deleted content. Blob bans are managed separately in Moderation.
 
 ### Enforcement
 
@@ -68,13 +76,18 @@ The raw `sha256` is stored so that the server can check incoming hashes with one
 
 Creating a blob ban:
 
-1. Deletes the stored file and its database record (all owners), if present.
+1. Takes content offline for all owners, retaining files, database records, ownership, and reports.
 2. Applies the same ban to related derived blobs recorded by the server: the optimized derivative of the blob, the original the blob was derived from, and their
    thumbnails. Each related blob gets its own ban row with the same category.
-3. Resolves any open reports for the banned hashes.
+3. Retains all reports for the banned hashes, without changing their dismissal state.
 
-Banning an already banned hash updates its category, and its note when a new one is given. Removing a blob ban allows the hash to be uploaded again. It does not
-restore deleted files.
+Banning an already banned hash updates its category, and its note when a new one is given. Removing a blob ban makes retained content available again and allows
+the hash to be uploaded again. It does not restore deleted files. Direct blob bans include the related media family; user bans respect the chosen ownership
+scope instead of expanding to other owners' derivatives.
+
+Moderation → Banned blobs shows whether each banned blob is still stored. Administrators can permanently delete one retained file or all retained banned files.
+Cleanup preserves the ban and reports. Storage failures preserve the database record so cleanup can be retried. Banned files are excluded from scheduled expiry
+and ownerless pruning, including thumbnail cleanup.
 
 ### Enforcement
 
@@ -84,8 +97,8 @@ restore deleted files.
 | `PUT /upload`                 | If the `X-SHA-256` header names a banned hash, reject before reading the body. Otherwise, after hashing, reject a banned hash and discard the written data. |
 | `PUT /mirror`                 | If the requested hash is banned, reject before fetching. Check the downloaded hash again.                                                                   |
 | `PUT /media`                  | Reject when the input hash or the optimized output hash is banned. A banned `X-SHA-256` is rejected before reading the body.                                |
-| `GET`, `HEAD /:sha256`        | Banned blobs are deleted when the ban is created, so they return 404 like any other missing blob.                                                           |
-| `GET /list/:pubkey`           | Banned blobs are deleted, so they are not listed.                                                                                                           |
+| `GET`, `HEAD /:sha256`        | Banned blobs return 404 before conditional responses, ranges, storage access, or S3 redirects.                                                              |
+| `GET /list/:pubkey`           | Banned blobs are excluded before pagination; banned thumbnails are omitted from generated thumbnail tags.                                                   |
 
 Upload rejections use HTTP **403** with `X-Reason: blob is blocked`.
 
@@ -94,7 +107,10 @@ Details:
 - `PUT /mirror`: the requested hash is the hash at the end of the URL path (Blossom blob URLs), otherwise the single `x` tag of the auth event. When neither
   identifies a hash, only the downloaded hash is checked.
 - `PUT /media`: a generated thumbnail that is itself banned is not stored; the upload still succeeds without it.
-- With S3 storage and `storage.s3.publicURL`, a ban deletes the object from the bucket, so it is no longer reachable at its public bucket URL either.
+- Retained bans enforce access through Blossom only. Direct access to public S3 buckets/CDNs bypasses Blossom: restrict those origins separately and purge
+  cached copies to take them offline there. Previously downloaded copies cannot be revoked.
+- Blob responses use `Cache-Control: public, no-cache` so new cached responses must revalidate and respect later bans. Old immutable cached responses need
+  explicit cache invalidation or expiry.
 - Each check is a single primary-key lookup in `banned_blobs`; pubkey checks are in memory.
 
 ## Data model
@@ -111,22 +127,27 @@ Moderation SQL lives in `src/db/moderation/` (accessed through `ModerationDataba
 
 Mounted under `/admin/api`, protected by the console's HTTP Basic Auth.
 
-| Method and path                | Description                                                                                               |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| `GET /bans/pubkeys`            | Paginated list of pubkey bans. `q` searches pubkey (hex or npub), reason, and note.                       |
-| `POST /bans/pubkeys`           | Body `{ pubkey, reason?, note?, content: "keep" \| "remove" }`. `pubkey` is hex or npub.                  |
-| `GET /bans/pubkeys/:pubkey`    | Ban status of a pubkey (`ban` is null when not banned).                                                   |
-| `DELETE /bans/pubkeys/:pubkey` | Lift a pubkey ban.                                                                                        |
-| `GET /bans/blobs`              | Paginated list of blob bans. `q` searches hash and note; `category` filters.                              |
-| `POST /bans/blobs`             | Body `{ sha256, category, note? }`. `sha256` may be a blob URL. Deletes the blob and related derivatives. |
-| `DELETE /bans/blobs/:sha256`   | Lift a blob ban.                                                                                          |
-| `GET /moderation/blobs/:ref`   | Ban status of a hash or blob URL: `{ sha256, stored, ban }`.                                              |
+| Method and path                      | Description                                                                                                                        |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /bans/pubkeys`                  | Paginated list of pubkey bans. `q` searches pubkey (hex or npub), reason, and note.                                                |
+| `POST /bans/pubkeys`                 | Body `{ pubkey, reason?, note?, content?: "keep" \| "ban" \| "remove", scope?: "unique" \| "all" }`; defaults to `ban` + `unique`. |
+| `GET /bans/pubkeys/:pubkey`          | Ban status of a pubkey (`ban` is null when not banned).                                                                            |
+| `DELETE /bans/pubkeys/:pubkey`       | Lift a pubkey ban.                                                                                                                 |
+| `GET /bans/blobs`                    | Paginated list of blob bans. `q` searches hash and note; `category` filters.                                                       |
+| `POST /bans/blobs`                   | Body `{ sha256, category, note? }`. `sha256` may be a blob URL. Bans the blob and related derivatives without deleting files.      |
+| `POST /bans/blobs/cleanup`           | Permanently delete all retained banned files, independently of filters; returns `{ success: true, deleted }`.                      |
+| `DELETE /bans/blobs/:sha256/content` | Delete one stored banned file, retaining its ban and reports.                                                                      |
+| `DELETE /bans/blobs/:sha256`         | Lift a blob ban.                                                                                                                   |
+| `GET /moderation/blobs/:ref`         | Ban status of a hash or blob URL: `{ sha256, stored, ban }`.                                                                       |
 
 Report moderation gains a `ban-blob` action (`POST /reports/:id/ban-blob`, optional body `{ category?, note? }`) alongside `dismiss` and `delete-blob`. The
 category defaults to the report type when it is a ban category, otherwise `other`. The blob and user pages gain ban actions.
 
-## Open questions
+Reports survive content deletion, bans, and pruning. Dismissal marks a report as dismissed instead of deleting it. The Reports page shows all reports by
+default, with independent status (`all`, `active`, `dismissed`) and blob availability (`all`, `stored`, `missing`) filters.
 
-- Whether `illegal` bans should offer a legal-hold option that keeps the file inaccessible instead of deleting it, for operators with reporting and preservation
-  obligations.
-- Whether banning a pubkey with `remove` should stop serving shared blobs until another owner re-uploads, instead of leaving them served.
+Administrators can explicitly delete reports using `POST /reports/cleanup` with `{ target: "missing" | "dismissed" }`. This action applies server-wide,
+independently of list filters or selection, and returns `{ success: true, deleted }`. Missing-blob cleanup checks for absence from the blob database at deletion
+time; dismissed cleanup deletes only dismissed reports. Neither action deletes blobs. Previously deleted reports cannot be recovered.
+
+The legacy `removedOwnership` result field is retained as zero; actions now keep ownership or delete content, rather than dropping individual ownership rows.

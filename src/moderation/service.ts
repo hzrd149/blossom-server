@@ -14,11 +14,12 @@ import {
   type BannedBlobRecord,
   type BannedPubkeyRecord,
   createModerationDatabase,
+  type ListedBannedBlobRecord,
   type ModerationDatabase,
   type Page,
   type PageQuery,
 } from "../db/moderation/index.ts";
-import { removeStoredBlob } from "./remove-blob.ts";
+import { mimeToExt } from "../utils/mime.ts";
 
 /** Invalid input to a moderation operation (maps to HTTP 400). */
 export class ModerationInputError extends Error {
@@ -33,16 +34,17 @@ export interface BanPubkeyInput {
   pubkey: string;
   reason?: BanCategory | null;
   note?: string | null;
-  /** "keep" (default) leaves blobs untouched; "remove" drops the pubkey's ownership and deletes blobs left with no owners. */
-  content?: "keep" | "remove";
+  content?: "keep" | "remove" | "ban";
+  scope?: "unique" | "all";
 }
 
 export interface BanPubkeyResult {
   pubkey: string;
-  /** Blobs the pubkey's ownership was removed from. */
+  /** @deprecated Always zero: actions retain ownership or delete the content itself. */
   removedOwnership: number;
-  /** Hashes whose records were deleted (orphaned blobs and their thumbnails). */
+  /** Hashes whose records were deleted. */
   deleted: string[];
+  banned: string[];
 }
 
 export interface BanBlobInput {
@@ -56,7 +58,7 @@ export interface BanBlobResult {
   banned: string[];
   /** Hashes whose stored records were deleted. */
   deleted: string[];
-  /** Reports resolved for the banned hashes. */
+  /** @deprecated Always zero: bans retain reports. Kept for API compatibility. */
   reportsResolved: number;
 }
 
@@ -96,18 +98,26 @@ export class ModerationService {
     if (!pubkey) throw new ModerationInputError("Expected a 64-character hex pubkey or an npub");
     const reason = input.reason ?? null;
     if (reason !== null && !(BAN_CATEGORIES as readonly string[]).includes(reason)) throw new ModerationInputError(`Unknown ban reason "${reason}"`);
+    const content = input.content ?? "ban";
+    const scope = input.scope ?? "unique";
+    if (!["keep", "remove", "ban"].includes(content)) throw new ModerationInputError("Unknown content action");
+    if (!["unique", "all"].includes(scope)) throw new ModerationInputError("Unknown ownership scope");
     await this.database.upsertBannedPubkey({ pubkey, reason, note: input.note?.trim() || null });
     this.bannedPubkeys.add(pubkey);
 
-    const result: BanPubkeyResult = { pubkey, removedOwnership: 0, deleted: [] };
-    if (input.content === "remove") {
-      const owned = await this.database.listOwnedBlobHashes(pubkey);
-      result.removedOwnership = owned.length;
-      for (const orphan of await this.database.removeOwnershipReturningOrphans(pubkey, owned)) {
-        result.deleted.push(...await removeStoredBlob(this.database, this.storage, orphan));
+    const result: BanPubkeyResult = { pubkey, removedOwnership: 0, deleted: [], banned: [] };
+    if (content !== "keep") {
+      const hashes = await this.database.listUserContentHashes(pubkey, scope);
+      if (content === "ban") {
+        await this.database.upsertBannedBlobs(hashes.map((sha256) => ({ sha256, category: reason ?? "other", note: input.note?.trim() || null })));
+        result.banned = hashes;
+      } else {
+        for (const hash of hashes) {
+          if (await this.removeContent(hash)) result.deleted.push(hash);
+        }
       }
     }
-    console.log(`[moderation] Banned pubkey ${pubkey}${input.content === "remove" ? ` (removed ${result.deleted.length} orphaned blob(s))` : ""}`);
+    console.log(`[moderation] Banned pubkey ${pubkey} (content=${content}, scope=${scope}, banned=${result.banned.length}, deleted=${result.deleted.length})`);
     return result;
   }
 
@@ -129,8 +139,7 @@ export class ModerationService {
   // --- Blob bans ---
 
   /**
-   * Ban a hash and its related media (derivative, original, thumbnails): record bans, delete
-   * stored records and files (all owners), and resolve reports.
+   * Ban a hash and its related media, retaining stored files, ownership, and reports.
    */
   async banBlob(input: BanBlobInput): Promise<BanBlobResult> {
     if (!HEX64_RE.test(input.sha256)) throw new ModerationInputError("Expected a 64-character lowercase hex SHA-256");
@@ -140,14 +149,37 @@ export class ModerationService {
     const hashes = [input.sha256, ...await this.database.getRelatedHashes(input.sha256)];
     await this.database.upsertBannedBlobs(hashes.map((sha256) => ({ sha256, category: input.category, note })));
 
-    const deleted: string[] = [];
-    for (const hash of hashes) deleted.push(...await removeStoredBlob(this.database, this.storage, hash));
-    const reportsResolved = await this.database.deleteReportsForBlobs(hashes);
     console.log(`[moderation] Banned blob ${input.sha256} (${input.category}) and ${hashes.length - 1} related hash(es)`);
-    return { banned: hashes, deleted: [...new Set(deleted)], reportsResolved };
+    return { banned: hashes, deleted: [], reportsResolved: 0 };
   }
 
-  /** Lift a blob ban (this hash only). Deleted files are not restored. */
+  /** Keep the ban and reports. Delete storage first so failed cleanup remains retryable. */
+  async deleteBannedContent(sha256: string): Promise<boolean> {
+    if (!HEX64_RE.test(sha256)) throw new ModerationInputError("Expected a 64-character lowercase hex SHA-256");
+    if (!(await this.database.isBlobBanned(sha256))) return false;
+    await this.removeContent(sha256);
+    return true;
+  }
+
+  async cleanupBannedContent(): Promise<number> {
+    let deleted = 0;
+    for (;;) {
+      const hashes = await this.database.listStoredBannedHashes(200);
+      if (!hashes.length) return deleted;
+      for (const hash of hashes) {
+        if (await this.removeContent(hash)) deleted++;
+      }
+    }
+  }
+
+  private async removeContent(sha256: string): Promise<boolean> {
+    const blob = await this.database.getBlob(sha256);
+    if (!blob) return false;
+    await this.storage.remove(sha256, mimeToExt(blob.type));
+    return await this.database.deleteBlob(sha256);
+  }
+
+  /** Lift a blob ban (this hash only), restoring public access to retained files. */
   unbanBlob(sha256: string): Promise<boolean> {
     return this.database.deleteBannedBlob(sha256);
   }
@@ -156,7 +188,7 @@ export class ModerationService {
     return this.database.getBannedBlob(sha256);
   }
 
-  listBannedBlobs(query: PageQuery & { category?: string }): Promise<Page<BannedBlobRecord>> {
+  listBannedBlobs(query: PageQuery & { category?: string }): Promise<Page<ListedBannedBlobRecord>> {
     return this.database.listBannedBlobs(query);
   }
 }

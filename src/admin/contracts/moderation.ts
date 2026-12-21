@@ -61,8 +61,8 @@ export const BanPubkeyBodySchema = z.object({
   pubkey: PubkeyInputSchema,
   reason: BanCategorySchema.nullish().transform((value) => value ?? null),
   note: NoteSchema,
-  /** "keep" leaves blobs untouched; "remove" drops the pubkey's ownership and deletes blobs left without owners. */
-  content: z.enum(["keep", "remove"]).default("keep"),
+  content: z.enum(["keep", "remove", "ban"]).default("ban"),
+  scope: z.enum(["unique", "all"]).default("unique"),
 });
 export type BanPubkeyBody = z.input<typeof BanPubkeyBodySchema>;
 
@@ -100,17 +100,21 @@ export interface BannedBlobDto {
   category: string;
   note: string | null;
   created: number;
+  stored: boolean;
 }
 
 export interface BanPubkeyResultDto {
   pubkey: string;
+  /** @deprecated Always zero: actions retain ownership or delete the content itself. */
   removedOwnership: number;
   deleted: string[];
+  banned: string[];
 }
 
 export interface BanBlobResultDto {
   banned: string[];
   deleted: string[];
+  /** @deprecated Always zero: bans retain reports. Kept for API compatibility. */
   reportsResolved: number;
 }
 

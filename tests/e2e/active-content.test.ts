@@ -163,7 +163,7 @@ Deno.test("blob responses isolate active content without changing ordinary retri
     assertEquals(activeNotModified.headers.get("X-Content-Type-Options"), "nosniff");
     assertEquals(activeNotModified.headers.get("Content-Disposition"), activeDisposition);
     assertEquals(activeNotModified.headers.get("ETag"), `"${active.hash}"`);
-    assertEquals(activeNotModified.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+    assertEquals(activeNotModified.headers.get("Cache-Control"), "public, no-cache");
     assertEquals(activeNotModified.headers.get("Last-Modified") !== null, true);
     assertEquals(activeNotModified.headers.has("Content-Length"), false);
     assertEquals(await activeNotModified.text(), "");
@@ -200,7 +200,7 @@ Deno.test("blob responses isolate active content without changing ordinary retri
     assertEquals(ordinaryNotModified.headers.get("X-Content-Type-Options"), "nosniff");
     assertEquals(ordinaryNotModified.headers.has("Content-Disposition"), false);
     assertEquals(ordinaryNotModified.headers.get("ETag"), `"${ordinary.hash}"`);
-    assertEquals(ordinaryNotModified.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+    assertEquals(ordinaryNotModified.headers.get("Cache-Control"), "public, no-cache");
     assertEquals(ordinaryNotModified.headers.get("Last-Modified") !== null, true);
     assertEquals(ordinaryNotModified.headers.has("Content-Length"), false);
     assertEquals(await ordinaryNotModified.text(), "");
@@ -214,7 +214,7 @@ Deno.test("blob responses isolate active content without changing ordinary retri
     assertEquals(ordinaryWeakNotModified.headers.get("X-Content-Type-Options"), "nosniff");
     assertEquals(ordinaryWeakNotModified.headers.has("Content-Disposition"), false);
     assertEquals(ordinaryWeakNotModified.headers.get("ETag"), `"${ordinary.hash}"`);
-    assertEquals(ordinaryWeakNotModified.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+    assertEquals(ordinaryWeakNotModified.headers.get("Cache-Control"), "public, no-cache");
     assertEquals(ordinaryWeakNotModified.headers.get("Last-Modified") !== null, true);
     assertEquals(ordinaryWeakNotModified.headers.has("Content-Length"), false);
     assertEquals(await ordinaryWeakNotModified.text(), "");
@@ -291,7 +291,7 @@ Deno.test("blob responses isolate active content without changing ordinary retri
     assertEquals(multipartNotModified.headers.get("X-Content-Type-Options"), "nosniff");
     assertEquals(multipartNotModified.headers.get("Content-Disposition"), multipartDisposition);
     assertEquals(multipartNotModified.headers.get("ETag"), `"${multipartActive.hash}"`);
-    assertEquals(multipartNotModified.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+    assertEquals(multipartNotModified.headers.get("Cache-Control"), "public, no-cache");
     assertEquals(multipartNotModified.headers.get("Last-Modified") !== null, true);
     assertEquals(multipartNotModified.headers.has("Content-Length"), false);
     assertEquals(await multipartNotModified.text(), "");
@@ -307,7 +307,7 @@ Deno.test("blob responses isolate active content without changing ordinary retri
     assertEquals(multipartWeakNotModified.headers.get("X-Content-Type-Options"), "nosniff");
     assertEquals(multipartWeakNotModified.headers.get("Content-Disposition"), multipartDisposition);
     assertEquals(multipartWeakNotModified.headers.get("ETag"), `"${multipartActive.hash}"`);
-    assertEquals(multipartWeakNotModified.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+    assertEquals(multipartWeakNotModified.headers.get("Cache-Control"), "public, no-cache");
     assertEquals(multipartWeakNotModified.headers.get("Last-Modified") !== null, true);
     assertEquals(multipartWeakNotModified.headers.has("Content-Length"), false);
     assertEquals(await multipartWeakNotModified.text(), "");

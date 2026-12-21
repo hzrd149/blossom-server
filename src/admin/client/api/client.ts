@@ -124,12 +124,20 @@ export const adminApi = {
     request<{ success: true; deleted: number }>("DELETE", `users/${pubkey}`),
   reportAction: (id: number, action: "dismiss" | "delete-blob") =>
     request<{ success: true }>("POST", `reports/${id}/${action}`),
+  cleanupReports: (target: "missing" | "dismissed") =>
+    request<{ success: true; deleted: number }>("POST", "reports/cleanup", {
+      target,
+    }),
   banReportedBlob: (id: number, body: ReportBanBody = {}) =>
     request<BanBlobResultDto & { success: true }>(
       "POST",
       `reports/${id}/ban-blob`,
       body,
     ),
+  cleanupBannedContent: () =>
+    request<{ success: true; deleted: number }>("POST", "bans/blobs/cleanup"),
+  deleteBannedContent: (sha256: string) =>
+    request<{ success: true }>("DELETE", `bans/blobs/${sha256}/content`),
 
   bannedPubkeys: (params: Partial<ModerationPageQuery>, signal: AbortSignal) =>
     get<ModerationPage<BannedPubkeyDto>>(

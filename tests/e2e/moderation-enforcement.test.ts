@@ -420,7 +420,7 @@ Deno.test({
 // --- Banning stored content ---
 
 Deno.test({
-  name: "banning a stored blob deletes it for every owner; GET 404, re-upload rejected, unban allows it again",
+  name: "banning a stored blob retains it offline for every owner; unban restores access without re-upload",
   async fn() {
     const sk = generateSecretKey();
     const pk = getPublicKey(sk);
@@ -431,12 +431,20 @@ Deno.test({
       await res.body?.cancel();
     }
     await runtime.moderation.banBlob({ sha256: hash, category: "spam" });
-    assertEquals(await isStored(hash), false);
-    assertEquals(await storage.has(hash, "txt"), false);
+    assertEquals(await isStored(hash), true);
+    assertEquals(await storage.has(hash, "txt"), true);
 
     const get = await request(`/${hash}.txt`);
     assertEquals(get.status, 404);
     await get.body?.cancel();
+    for (const method of ["GET", "HEAD"]) {
+      for (const headers of [{ Range: "bytes=0-3" }, { "If-None-Match": `"${hash}"` }] as Record<string, string>[]) {
+        const response = await request(`/${hash.toUpperCase()}.png/`, { method, headers });
+        assertEquals(response.status, 404);
+        assertEquals(response.headers.get("Cache-Control"), "no-store");
+        await response.body?.cancel();
+      }
+    }
     const list = await request(`/list/${pk}`);
     assertEquals(await list.json(), []);
 
@@ -445,9 +453,11 @@ Deno.test({
     assertEquals(await stagedFiles(), []);
 
     assert(await runtime.moderation.unbanBlob(hash));
-    const reupload = await upload(bytes);
-    assertEquals(reupload.status, 201);
-    await reupload.body?.cancel();
+    const restored = await request(`/${hash}`);
+    assertEquals(restored.status, 200);
+    assertEquals(await restored.text(), new TextDecoder().decode(bytes));
+    const listed = await (await request(`/list/${pk}`)).json();
+    assertEquals(listed.map((item: { sha256: string }) => item.sha256), [hash]);
   },
   ...testOpts,
 });

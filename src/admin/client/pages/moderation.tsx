@@ -124,7 +124,10 @@ function BannedUsersTab() {
   const invalidate = useInvalidate();
   const unban = useMutation({
     mutationFn: adminApi.unbanPubkey,
-    onSuccess: () => notify("User unbanned. Removed content is not restored."),
+    onSuccess: () =>
+      notify(
+        "User unbanned. Blob bans remain; deleted files are not restored.",
+      ),
     onSettled: invalidate,
   });
   return (
@@ -181,7 +184,7 @@ function BannedUsersTab() {
                       <ConfirmButton
                         className="btn btn-ghost btn-sm"
                         title="Unban user?"
-                        description="The user can upload, mirror, and report again. Content removed by the ban is not restored."
+                        description="The user can upload, mirror, and report again. Blob bans must be lifted separately. Deleted files are not restored."
                         confirmLabel="Unban"
                         onConfirm={() => unban.mutateAsync(ban.pubkey)}
                       >
@@ -217,14 +220,44 @@ function BannedBlobsTab() {
     mutationFn: adminApi.unbanBlob,
     onSuccess: () =>
       notify(
-        "Blob unbanned. It can be uploaded again; deleted files are not restored.",
+        "Blob unbanned. Retained content is available again; deleted files are not restored.",
       ),
+    onSettled: invalidate,
+  });
+  const cleanup = useMutation({
+    mutationFn: adminApi.cleanupBannedContent,
+    onSuccess: (result) =>
+      notify(
+        `${result.deleted} stored banned blob(s) permanently deleted. Bans and reports retained.`,
+      ),
+    onSettled: invalidate,
+  });
+  const remove = useMutation({
+    mutationFn: adminApi.deleteBannedContent,
+    onSuccess: () => notify("Stored file deleted. Ban and reports retained."),
     onSettled: invalidate,
   });
   return (
     <>
-      <PageToolbar actions={<BanBlobButton className="btn btn-error" />}>
-        Banned hashes are deleted and refused on upload and mirror.
+      <PageToolbar
+        actions={
+          <>
+            <BanBlobButton className="btn btn-error" />
+            <ConfirmButton
+              className="btn btn-error btn-outline"
+              disabled={cleanup.isPending || remove.isPending}
+              title="Delete all stored banned blobs?"
+              description="Permanently deletes all retained banned files across the server, regardless of filters. Bans and reports remain. This cannot be undone."
+              confirmLabel="Delete stored files"
+              onConfirm={() => cleanup.mutateAsync()}
+            >
+              Clean up banned files
+            </ConfirmButton>
+          </>
+        }
+      >
+        Banned content is offline and refused on upload and mirror. Stored files
+        remain until explicitly deleted.
       </PageToolbar>
       <SearchForm
         q={q}
@@ -239,7 +272,7 @@ function BannedBlobsTab() {
           onChange={(value) => setSearch({ category: value, page: 1 })}
         />
       </SearchForm>
-      <ErrorAlert error={unban.error} />
+      <ErrorAlert error={unban.error ?? cleanup.error ?? remove.error} />
       <ListFrame {...query} empty="No banned blobs.">
         {(items) => (
           <>
@@ -249,6 +282,7 @@ function BannedBlobsTab() {
                 <th>Category</th>
                 <th>Note</th>
                 <th>Banned</th>
+                <th>Storage</th>
                 <th className="text-right">Actions</th>
               </tr>
             </thead>
@@ -267,6 +301,7 @@ function BannedBlobsTab() {
                   <td title={formatDate(ban.created)}>
                     {formatRelative(ban.created)}
                   </td>
+                  <td>{ban.stored ? "Retained" : "Not stored"}</td>
                   <td>
                     <div className="flex justify-end gap-1">
                       <CopyButton
@@ -277,11 +312,22 @@ function BannedBlobsTab() {
                       <ConfirmButton
                         className="btn btn-ghost btn-sm"
                         title="Unban blob?"
-                        description="The hash can be uploaded again. Deleted files are not restored."
+                        description="Retained content becomes publicly available again. The hash can be uploaded again. Deleted files are not restored."
                         confirmLabel="Unban"
                         onConfirm={() => unban.mutateAsync(ban.sha256)}
                       >
                         Unban
+                      </ConfirmButton>
+                      <ConfirmButton
+                        className="btn btn-ghost btn-sm text-error"
+                        disabled={!ban.stored || remove.isPending ||
+                          cleanup.isPending}
+                        title="Delete stored banned file?"
+                        description="Permanently deletes this stored file for all owners. Its ban and reports remain. This cannot be undone."
+                        confirmLabel="Delete file"
+                        onConfirm={() => remove.mutateAsync(ban.sha256)}
+                      >
+                        Delete file
                       </ConfirmButton>
                     </div>
                   </td>

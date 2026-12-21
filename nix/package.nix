@@ -6,7 +6,7 @@
 let
   inherit (pkgs) lib;
 
-  adminBundleHash = "sha256-SAew3Ihq8QFLjYE4tCr3oRrerjqntZoSlS1Yd7OjpNg=";
+  adminBundleHash = "sha256-NWeO86gFczYmzthUElv96uUz+5uk15UXhLmQxj/vUEg=";
   adminBundle = (pkgs.buildDenoBundle {
     pname = "blossom-server-admin";
     inherit version src;
@@ -55,11 +55,12 @@ let
       --minify
   '';
 
-  blossom-server = pkgs.buildDenoApplication {
+  blossom-server = lib.makeOverridable pkgs.buildDenoApplication {
     pname = "blossom-server";
     inherit version src;
 
     entrypoint = "main.ts";
+    deno = pkgs.deno;
     denoDepsHash = "sha256-VwV+WagVXen5iTNSWpJ3It0Owpd5lp2w4BPY1OUYgvE=";
     runtimeInputs = [ pkgs.ffmpeg ];
     runFlags = [

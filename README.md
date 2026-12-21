@@ -148,6 +148,19 @@ S3_SECRET_KEY=secret
 This works with runtime paths produced by secret managers such as sops-nix or agenix. The module defaults to `127.0.0.1:3000` and keeps the firewall closed,
 which is suitable when running behind a reverse proxy.
 
+The server package defaults to Deno from Blossom's locked Nixpkgs input. To use Deno from your NixOS configuration's package set, override the service package
+in a module that takes `pkgs`:
+
+```nix
+services.blossom-server.package =
+  blossom-server.packages.${pkgs.stdenv.hostPlatform.system}.blossom-server.override {
+    deno = pkgs.deno;
+    denoDepsHash = pkgs.lib.fakeHash; # Replace with the hash reported by the first build.
+  };
+```
+
+The override uses the selected Deno for both the server runtime and its dependency cache. The prebuilt browser assets continue to use the flake's Deno.
+
 For a complete, runnable example, see the [NixOS VM guide](nix/VM-EXAMPLE.md). It builds a QEMU VM from this flake and also shows how to activate the same
 configuration on an existing NixOS host with `nixos-rebuild`.
 

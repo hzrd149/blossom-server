@@ -4,7 +4,7 @@ import { z } from "zod";
 import { InvalidConfigError } from "../../../config/loader.ts";
 import { ConfigChangedError, ConfigNotWritableError } from "../../../config/editor.ts";
 import { ContentQuerySchema } from "../../contracts/content.ts";
-import { ReportsQuerySchema } from "../../contracts/reports.ts";
+import { ReportCleanupSchema, ReportsQuerySchema } from "../../contracts/reports.ts";
 import type { AdminApiError } from "../../contracts/errors.ts";
 import { RenderRulesBodySchema, RulePreviewBodySchema, SaveRulesBodySchema } from "../../contracts/rules.ts";
 import type { ManagementServices } from "../../services/index.ts";
@@ -110,6 +110,10 @@ export function buildAdminApi(services: ManagementServices): Hono {
     if (!/^[a-f0-9]{64}$/.test(pubkey)) return c.json({ error: "Invalid pubkey" }, 400);
     return c.json({ success: true, deleted: await services.users.deleteContent(pubkey) });
   });
+  app.post("/reports/cleanup", async (c) => {
+    const { target } = await parseBody(c, ReportCleanupSchema);
+    return c.json({ success: true, deleted: await services.reports.cleanup(target) });
+  });
   app.post("/reports/:id/:action", async (c) => {
     const id = Number(c.req.param("id"));
     if (!Number.isSafeInteger(id) || id < 1) return c.json({ error: "Invalid report id" }, 400);
@@ -161,6 +165,11 @@ export function buildAdminApi(services: ManagementServices): Hono {
   });
   app.get("/bans/blobs", async (c) => c.json(await services.moderation.listBannedBlobs(BannedBlobsQuerySchema.parse(c.req.query()))));
   app.post("/bans/blobs", async (c) => c.json(await services.moderation.banBlob(await parseBody(c, BanBlobBodySchema))));
+  app.post("/bans/blobs/cleanup", async (c) => c.json({ success: true, deleted: await services.moderation.cleanupBannedContent() }));
+  app.delete("/bans/blobs/:sha256/content", async (c) => {
+    if (!(await services.moderation.deleteBannedContent(hashParam(c)))) return c.json<AdminApiError>({ error: "Blob is not banned" }, 404);
+    return c.json({ success: true });
+  });
   app.delete("/bans/blobs/:sha256", async (c) => {
     if (!(await services.moderation.unbanBlob(hashParam(c)))) return c.json<AdminApiError>({ error: "Blob is not banned" }, 404);
     return c.json({ success: true });
