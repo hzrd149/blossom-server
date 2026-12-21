@@ -25,7 +25,10 @@
           f system (
             import nixpkgs {
               inherit system;
-              overlays = [ deno2nix.overlays.default ];
+              overlays = [
+                (final: _prev: { deno = final.callPackage ./nix/deno.nix { }; })
+                deno2nix.overlays.default
+              ];
             }
           )
         );

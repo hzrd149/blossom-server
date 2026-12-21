@@ -60,7 +60,7 @@ let
     inherit version src;
 
     entrypoint = "main.ts";
-    denoDepsHash = "sha256-VwV+WagVXen5iTNSWpJ3It0Owpd5lp2w4BPY1OUYgvE=";
+    denoDepsHash = "sha256-tBW9+6BfA1A0ZYwbdYsLJwx8jbNf7TjZnS4eAORTnxk=";
     runtimeInputs = [ pkgs.ffmpeg ];
     runFlags = [
       "-P"
