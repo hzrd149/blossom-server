@@ -463,6 +463,42 @@ Deno.test({
 });
 
 Deno.test({
+  name: "banned pubkey: a co-owner cannot hide a blob from scope all, and unique reports it",
+  async fn() {
+    const victimSk = generateSecretKey();
+    const victimPk = getPublicKey(victimSk);
+    const claimantSk = generateSecretKey();
+    const claimantPk = getPublicKey(claimantSk);
+    const { bytes, hash } = await blob("co-owned");
+    // The victim uploads; a second key uploads the same bytes and becomes a co-owner.
+    for (const sk of [victimSk, claimantSk]) {
+      const res = await upload(bytes, { sk });
+      assert(res.status === 200 || res.status === 201, `upload status ${res.status}`);
+      await res.body?.cancel();
+    }
+
+    // The default scope leaves the blob to the co-owner and names it with both owners.
+    const unique = await runtime.moderation.banPubkey({ pubkey: victimPk, content: "remove", scope: "unique" });
+    assertEquals(unique.deleted, []);
+    assertEquals(unique.skippedCount, 1);
+    assertEquals(unique.skipped, [{ sha256: hash, owners: [victimPk, claimantPk].sort(), thumbnailOf: null, owned: true }]);
+    const kept = await request(`/${hash}`);
+    assertEquals(kept.status, 200);
+    await kept.body?.cancel();
+
+    // Scope all removes the blob for every owner, so there is nothing left to report.
+    const all = await runtime.moderation.banPubkey({ pubkey: victimPk, content: "remove", scope: "all" });
+    assertEquals(all.deleted, [hash]);
+    assertEquals(all.skipped, []);
+    assertEquals(await isStored(hash), false);
+    const gone = await request(`/${hash}`);
+    assertEquals(gone.status, 404);
+    await gone.body?.cancel();
+  },
+  ...testOpts,
+});
+
+Deno.test({
   name: "moderation e2e teardown",
   async fn() {
     await stopServerRuntime(runtime);

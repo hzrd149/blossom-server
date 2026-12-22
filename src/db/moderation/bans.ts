@@ -102,27 +102,99 @@ export async function listOwnedBlobHashes(db: Client, pubkey: string): Promise<s
   return (await db.execute({ sql: "SELECT blob FROM owners WHERE pubkey = ?", args: [pubkey] })).rows.map((row) => String(row[0]));
 }
 
-/** Select owned blobs and exclusively used generated thumbnails without affecting unrelated owners. */
-export async function listUserContentHashes(db: Client, pubkey: string, scope: "unique" | "all"): Promise<string[]> {
-  const rs = await db.execute({
-    sql: `WITH selected AS (
-      SELECT b.sha256 FROM blobs b JOIN owners o ON o.blob = b.sha256
-      WHERE o.pubkey = ? AND (? = 'all' OR (
-        NOT EXISTS (SELECT 1 FROM owners other WHERE other.blob = b.sha256 AND other.pubkey <> ?)
-        AND NOT EXISTS (
-          SELECT 1 FROM media_thumbnails mt JOIN owners other ON other.blob = mt.parent_sha256
-          WHERE mt.thumbnail_sha256 = b.sha256 AND other.pubkey <> ?
-        )
-      ))
+/** Most skipped blobs returned per ban; `total` keeps the exact count. */
+export const SKIPPED_CONTENT_LIMIT = 500;
+
+/** A blob of a banned pubkey that the ownership scope left available. */
+export interface SkippedBlobRecord {
+  sha256: string;
+  /** Current owners, sorted; includes the banned pubkey for blobs it still owns. */
+  owners: string[];
+  /** Parent media blob when this hash is one of its generated thumbnails. */
+  thumbnailOf: string | null;
+  /** The pubkey owns this blob itself (false: only a thumbnail of an affected parent). */
+  owned: boolean;
+}
+
+export interface UserContent {
+  /** Owned blobs in scope and the exclusively used generated thumbnails that follow them. */
+  affected: string[];
+  /** Blobs the scope left available; `items` holds the first `SKIPPED_CONTENT_LIMIT` of `total`. */
+  skipped: { items: SkippedBlobRecord[]; total: number };
+}
+
+/**
+ * Prefix shared by the listUserContent statements, each repeated because a batch runs
+ * them separately. `selected` is the owned blobs in scope, `affected` adds the generated
+ * thumbnails that follow them, and `owned_skipped` is the owned blobs `unique` left
+ * available. Arguments: pubkey, scope, pubkey, pubkey, pubkey, pubkey, scope.
+ */
+const USER_CONTENT_CTE = `WITH selected AS (
+  SELECT b.sha256 FROM blobs b JOIN owners o ON o.blob = b.sha256
+  WHERE o.pubkey = ? AND (? = 'all' OR (
+    NOT EXISTS (SELECT 1 FROM owners other WHERE other.blob = b.sha256 AND other.pubkey <> ?)
+    AND NOT EXISTS (
+      SELECT 1 FROM media_thumbnails mt JOIN owners other ON other.blob = mt.parent_sha256
+      WHERE mt.thumbnail_sha256 = b.sha256 AND other.pubkey <> ?
     )
-    SELECT sha256 FROM selected UNION
-    SELECT mt.thumbnail_sha256 FROM media_thumbnails mt JOIN selected s ON s.sha256 = mt.parent_sha256
-    WHERE NOT EXISTS (SELECT 1 FROM owners o WHERE o.blob = mt.thumbnail_sha256 AND o.pubkey <> ?)
-      AND NOT EXISTS (SELECT 1 FROM media_thumbnails other WHERE other.thumbnail_sha256 = mt.thumbnail_sha256
-        AND other.parent_sha256 NOT IN (SELECT sha256 FROM selected))`,
-    args: [pubkey, scope, pubkey, pubkey, pubkey],
-  });
-  return rs.rows.map((row) => String(row[0]));
+  ))
+), affected AS (
+  SELECT sha256 FROM selected UNION
+  SELECT mt.thumbnail_sha256 FROM media_thumbnails mt JOIN selected s ON s.sha256 = mt.parent_sha256
+  WHERE NOT EXISTS (SELECT 1 FROM owners o WHERE o.blob = mt.thumbnail_sha256 AND o.pubkey <> ?)
+    AND NOT EXISTS (SELECT 1 FROM media_thumbnails other WHERE other.thumbnail_sha256 = mt.thumbnail_sha256
+                    AND other.parent_sha256 NOT IN (SELECT sha256 FROM selected))
+), owned_skipped AS (
+  SELECT b.sha256 FROM blobs b JOIN owners o ON o.blob = b.sha256
+  WHERE o.pubkey = ? AND ? = 'unique' AND b.sha256 NOT IN (SELECT sha256 FROM affected)
+)`;
+
+/** Owners of `<column>` as one space-separated string (empty when there are none). */
+const ownersOf = (column: string) => `COALESCE((SELECT GROUP_CONCAT(own.pubkey, ' ') FROM owners own WHERE own.blob = ${column}), '')`;
+
+/** One parent of a thumbnail (the lowest hash when several stored blobs share it). */
+const thumbnailParentOf = (column: string) => `(SELECT MIN(link.parent_sha256) FROM media_thumbnails link WHERE link.thumbnail_sha256 = ${column})`;
+
+/**
+ * Skipped blobs: owned blobs the scope left available, then generated thumbnails of affected
+ * parents that have an owner or also serve a parent outside the scope.
+ */
+const USER_CONTENT_SKIPPED = `SELECT s.sha256, ${ownersOf("s.sha256")} AS owners, ${thumbnailParentOf("s.sha256")} AS thumbnail_of, 1 AS owned
+  FROM owned_skipped s
+  UNION ALL
+  SELECT mt.thumbnail_sha256, ${ownersOf("mt.thumbnail_sha256")}, ${thumbnailParentOf("mt.thumbnail_sha256")}, 0
+  FROM media_thumbnails mt JOIN selected p ON p.sha256 = mt.parent_sha256
+  WHERE mt.thumbnail_sha256 NOT IN (SELECT sha256 FROM affected) AND mt.thumbnail_sha256 NOT IN (SELECT sha256 FROM owned_skipped)
+  GROUP BY mt.thumbnail_sha256`;
+
+function skippedBlobRow(row: Row): SkippedBlobRecord {
+  return {
+    sha256: String(row.sha256),
+    owners: String(row.owners).split(" ").filter(Boolean).sort(),
+    thumbnailOf: row.thumbnail_of == null ? null : String(row.thumbnail_of),
+    owned: Boolean(row.owned),
+  };
+}
+
+/**
+ * List the content of a pubkey ban: owned blobs in scope with the exclusively used
+ * generated thumbnails that follow them, without affecting unrelated owners, and report
+ * what the scope left available. Under `unique`, a blob is skipped when another key owns
+ * it or when it is the thumbnail of a blob another key owns. A generated thumbnail with an
+ * owner or an unaffected parent is skipped in both scopes. The list is the same for `ban`
+ * and `remove`. One read batch; the skipped list is capped at `limit` while `total` is exact.
+ */
+export async function listUserContent(db: Client, pubkey: string, scope: "unique" | "all", limit = SKIPPED_CONTENT_LIMIT): Promise<UserContent> {
+  const args = [pubkey, scope, pubkey, pubkey, pubkey, pubkey, scope];
+  const [affected, items, count] = await db.batch([
+    { sql: `${USER_CONTENT_CTE} SELECT sha256 FROM affected ORDER BY sha256`, args },
+    { sql: `${USER_CONTENT_CTE} SELECT * FROM (${USER_CONTENT_SKIPPED}) ORDER BY owned DESC, sha256 ASC LIMIT ?`, args: [...args, limit] },
+    { sql: `${USER_CONTENT_CTE} SELECT COUNT(*) FROM (${USER_CONTENT_SKIPPED})`, args },
+  ], "read");
+  return {
+    affected: affected.rows.map((row) => String(row[0])),
+    skipped: { items: items.rows.map(skippedBlobRow), total: Number(count.rows[0][0]) },
+  };
 }
 
 export async function listStoredBannedHashes(db: Client, limit: number): Promise<string[]> {

@@ -103,12 +103,30 @@ export interface BannedBlobDto {
   stored: boolean;
 }
 
+/** A blob of a banned pubkey that the ownership scope left available. */
+export interface SkippedBlobDto {
+  sha256: string;
+  /** Current owners, sorted; includes the banned pubkey for blobs it still owns. */
+  owners: string[];
+  /** Parent media blob when this hash is one of its generated thumbnails. */
+  thumbnailOf: string | null;
+  /** The banned pubkey owns this blob itself (false: only a thumbnail of an affected parent). */
+  owned: boolean;
+}
+
 export interface BanPubkeyResultDto {
   pubkey: string;
   /** @deprecated Always zero: actions retain ownership or delete the content itself. */
   removedOwnership: number;
   deleted: string[];
   banned: string[];
+  /**
+   * Blobs the scope left available, with their owners: shared blobs under `unique`, and
+   * generated thumbnails that have an owner or serve an unaffected parent in both scopes.
+   * The first 500; `skippedCount` is exact.
+   */
+  skipped: SkippedBlobDto[];
+  skippedCount: number;
 }
 
 export interface BanBlobResultDto {

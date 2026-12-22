@@ -68,7 +68,9 @@ export function Link(
 ) {
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
     onClick?.(event);
+    // An explicit target is left to the browser (e.g. "_blank" keeps a dialog open).
     if (
+      props.target !== undefined ||
       event.defaultPrevented || event.button !== 0 || event.metaKey ||
       event.ctrlKey || event.shiftKey || event.altKey
     ) {
