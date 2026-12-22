@@ -17,8 +17,9 @@ import { join } from "@std/path";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import type { NostrEvent } from "nostr-tools";
 import type { Client } from "@libsql/client";
-import { countOwners, isOwner } from "../../src/db/blobs.ts";
+import { countOwners, deleteBlob, getBlob, getBlobsForPrune, isOwner } from "../../src/db/blobs.ts";
 import { initDb } from "../../src/db/client.ts";
+import { createServerRuntime, stopServerRuntime } from "../../src/runtime.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
 import type { WriteSession } from "../../src/storage/interface.ts";
 import { initPool } from "../../src/workers/pool.ts";
@@ -1108,6 +1109,105 @@ Deno.test({
       assertEquals(await isOwner(db, hash, pk2), true);
     }
     assertEquals(await countOwners(db, hash), 2);
+    assertEquals(await stagingEntries(), []);
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: a non-owner's verified re-upload does not make a live blob prunable",
+  async fn() {
+    const pruneDb = await initDb({ path: join(tmpDir, "dedup-prune.db") });
+    const pruneStorage = new LocalStorage(join(tmpDir, "blobs-dedup-prune"));
+    await pruneStorage.setup();
+    const pruneConfig = ConfigSchema.parse({
+      publicDomain: "localhost",
+      storage: { rules: [{ type: "*", expiration: "1 week", basis: "accessed" }] },
+      upload: { requireAuth: true, enabled: true },
+    });
+    const runtime = await createServerRuntime(pruneDb, pruneStorage, pruneConfig);
+    const pruneApp = await buildApp(pruneDb, pruneStorage, pruneConfig, { runtime });
+    const bytes = new TextEncoder().encode("a dedup must not make this blob prunable");
+    const hash = await sha256Hex(bytes);
+    const put = (secretKey: Uint8Array) =>
+      pruneApp.fetch(
+        new Request("http://localhost/upload", {
+          method: "PUT",
+          headers: {
+            "Content-Length": String(bytes.byteLength),
+            "Content-Type": "text/plain",
+            "X-SHA-256": hash,
+            Authorization: encodeAuth(makeUploadAuth({ hash }, secretKey)),
+          },
+          body: bytes.slice(),
+        }),
+      );
+
+    try {
+      const first = await put(sk);
+      assertEquals(first.status, 201);
+      await first.body?.cancel();
+
+      // Uploaded and last accessed 30 days ago, so the one-week rule would take the blob.
+      const old = Math.floor(Date.now() / 1000) - 30 * 24 * 60 * 60;
+      await pruneDb.execute({ sql: "UPDATE blobs SET uploaded = ? WHERE sha256 = ?", args: [old, hash] });
+      await pruneDb.execute({ sql: "UPDATE accessed SET timestamp = ? WHERE blob = ?", args: [old, hash] });
+
+      const second = await put(sk2);
+      assertEquals(second.status, 200);
+      await second.body?.cancel();
+      assertEquals(await isOwner(pruneDb, hash, pk2), true);
+
+      const now = Math.floor(Date.now() / 1000);
+      assertEquals(await getBlobsForPrune(pruneDb, now - 7 * 24 * 60 * 60, 1000, "accessed"), []);
+      assertEquals((await runtime.prune.trigger())!.deleted, 0);
+      assertEquals((await getBlob(pruneDb, hash))!.sha256, hash);
+      assertEquals(await pruneStorage.has(hash, "txt"), true);
+    } finally {
+      await stopServerRuntime(runtime);
+      pruneDb.close();
+    }
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: a dedup candidate removed during the transfer is stored as a new upload",
+  async fn() {
+    const bytes = new TextEncoder().encode("vanishing dedup candidate");
+    const hash = await sha256Hex(bytes);
+    const seed = await dedupPut(hash, { body: bytes, contentLength: bytes.byteLength });
+    assertEquals(seed.status, 201);
+    await seed.body?.cancel();
+
+    // The row and its file disappear from under the transfer once the first chunk is on its way.
+    const half = Math.floor(bytes.byteLength / 2);
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        pulls++;
+        if (pulls === 1) {
+          controller.enqueue(bytes.slice(0, half));
+          return;
+        }
+        assertEquals(await deleteBlob(db, hash), true);
+        assertEquals(await storage.remove(hash, ""), true);
+        controller.enqueue(bytes.slice(half));
+        controller.close();
+      },
+    });
+
+    const res = await dedupPut(hash, { body: stream, contentLength: bytes.byteLength, secretKey: sk2 });
+    assertEquals(res.status, 201);
+    const descriptor = await res.json();
+    assertEquals(descriptor.sha256, hash);
+    assertEquals(pulls, 2);
+
+    // Nothing of the removed record survives: the caller is the sole owner and the file is back.
+    assertEquals(await countOwners(db, hash), 1);
+    assertEquals(await isOwner(db, hash, pk2), true);
+    assertEquals(await isOwner(db, hash, pk), false);
+    assertEquals(await storedFiles(hash), [hash]);
     assertEquals(await stagingEntries(), []);
   },
   ...testOpts,
