@@ -406,6 +406,44 @@ Deno.test({
 });
 
 Deno.test({
+  name: "DELETE blob: purging the parent removes a claimed thumbnail",
+  async fn() {
+    const { parentHash, thumbHash } = await seedLinkedThumbnail("guard-cascade");
+
+    // A claimant owns the thumbnail — the purge must still remove it with its parent.
+    await db.execute({
+      sql: "INSERT INTO owners (blob, pubkey, uploaded) VALUES (?, ?, ?)",
+      args: [thumbHash, getPublicKey(sk2), Math.floor(Date.now() / 1000)],
+    });
+
+    const res = await appWithAuth.fetch(
+      new Request(`http://localhost/${parentHash}`, {
+        method: "DELETE",
+        headers: { Authorization: encodeAuth(makeDeleteAuth(parentHash, sk)) },
+      }),
+    );
+    assertEquals(res.status, 204);
+    await res.body?.cancel();
+
+    // The parent purge cascades: both blob rows, the link row, and both files are gone.
+    assertEquals(await getBlob(db, parentHash), null);
+    assertEquals(await getBlob(db, thumbHash), null);
+    const links = await db.execute({
+      sql: "SELECT COUNT(*) FROM media_thumbnails WHERE parent_sha256 = ?",
+      args: [parentHash],
+    });
+    assertEquals(Number(links.rows[0][0]), 0);
+    assertEquals(await fileExists(join(storageDir, `${parentHash}.png`)), false);
+    assertEquals(await fileExists(join(storageDir, `${thumbHash}.webp`)), false);
+
+    const gone = await appWithAuth.fetch(new Request(`http://localhost/${thumbHash}`));
+    assertEquals(gone.status, 404);
+    await gone.body?.cancel();
+  },
+  ...testOpts,
+});
+
+Deno.test({
   name: "DELETE blob: a thumbnail whose parent is gone deletes normally",
   async fn() {
     const { parentHash, thumbHash } = await seedLinkedThumbnail("guard-unlinked");
