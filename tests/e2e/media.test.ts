@@ -779,6 +779,7 @@ Deno.test({
     const secondDescriptor = await second.json() as { sha256: string; nip94: string[][] };
     assertEquals(secondDescriptor.sha256, firstDescriptor.sha256);
     assertEquals(thumbOf(secondDescriptor), thumbHash);
+    assertEquals(secondDescriptor.nip94.find(([key]) => key === "thumb")?.[1], `http://localhost/${thumbHash}.png`);
     assertEquals((await getMediaThumbnail(db, secondDescriptor.sha256))?.sha256, thumbHash);
     assertEquals(await filesFor(thumbHash), [`${thumbHash}.png`]);
   },

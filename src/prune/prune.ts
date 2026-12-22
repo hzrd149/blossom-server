@@ -15,14 +15,17 @@
  */
 
 import type { Client } from "@libsql/client";
+import { withBlobDeletionLocks } from "../storage/blob-lock.ts";
 import type { StorageRule } from "../policy/rule-schema.ts";
 import type { IBlobStorage } from "../storage/interface.ts";
 import {
   type BlobPruneRecord,
+  countOwners,
   deleteBlob,
+  getBlob,
   getBlobsForPrune,
-  getMediaThumbnailsForParent,
   getOwnerlessBlobCandidates,
+  isThumbnailOfStoredBlob,
   type OwnerlessScanRecord,
   type PruneCursor,
   type PruneSource,
@@ -152,32 +155,38 @@ export async function pruneStorage(
   };
 
   /** Delete a blob plus its generated thumbnails (or only report them in a dry run). */
-  const removeBlob = async (row: { sha256: string; size: number; type: string | null }, reason: PruneReason) => {
-    const thumbnails = [];
-    for (const thumbnail of await getMediaThumbnailsForParent(db, row.sha256)) {
-      if (!(await isBlobBanned(db, thumbnail.sha256))) thumbnails.push(thumbnail);
-    }
-    if (!dryRun) {
-      // Keep all metadata (including thumbnail links) until storage cleanup succeeds,
-      // so a later cycle can retry failures. Already-missing files are safe to retry.
-      await storage.remove(row.sha256, mimeToExt(row.type));
-      for (const thumbnail of thumbnails) {
-        await storage.remove(thumbnail.sha256, mimeToExt(thumbnail.type));
+  const removeBlob = (row: BlobPruneRecord | OwnerlessScanRecord, reason: PruneReason) =>
+    withBlobDeletionLocks(db, row.sha256, async (linked) => {
+      // The scan precedes lease acquisition. Skip stale candidates after a concurrent upload.
+      const current = await getBlob(db, row.sha256);
+      if (!current || current.type !== row.type || await isThumbnailOfStoredBlob(db, row.sha256)) return;
+      if ("uploaded" in row && current.uploaded !== row.uploaded) return;
+      if (await countOwners(db, row.sha256) !== ("owners" in row ? row.owners.length : 0)) return;
+      const thumbnails = [];
+      for (const thumbnail of linked) {
+        if (!(await isBlobBanned(db, thumbnail.sha256))) thumbnails.push(thumbnail);
       }
-      await deleteBlob(db, row.sha256); // FK cascade removes owners + accessed rows
-      metrics?.add("blossom_prune_deleted_bytes_total", "", row.size, "Logical bytes removed by pruning; not physical backend usage.");
-    }
-    deleted++;
-    report({ sha256: row.sha256, size: row.size, type: row.type, reason });
-    for (const thumbnail of thumbnails) {
       if (!dryRun) {
-        await deleteBlob(db, thumbnail.sha256);
-        metrics?.add("blossom_prune_deleted_bytes_total", "", thumbnail.size, "Logical bytes removed by pruning; not physical backend usage.");
+        // Keep all metadata (including thumbnail links) until storage cleanup succeeds,
+        // so a later cycle can retry failures. Already-missing files are safe to retry.
+        await storage.remove(row.sha256, mimeToExt(row.type));
+        for (const thumbnail of thumbnails) {
+          await storage.remove(thumbnail.sha256, mimeToExt(thumbnail.type));
+        }
+        await deleteBlob(db, row.sha256); // FK cascade removes owners + accessed rows
+        metrics?.add("blossom_prune_deleted_bytes_total", "", row.size, "Logical bytes removed by pruning; not physical backend usage.");
       }
       deleted++;
-      report({ ...thumbnail, reason: { kind: "thumbnail", parent: row.sha256 } });
-    }
-  };
+      report({ sha256: row.sha256, size: row.size, type: row.type, reason });
+      for (const thumbnail of thumbnails) {
+        if (!dryRun) {
+          await deleteBlob(db, thumbnail.sha256);
+          metrics?.add("blossom_prune_deleted_bytes_total", "", thumbnail.size, "Logical bytes removed by pruning; not physical backend usage.");
+        }
+        deleted++;
+        report({ ...thumbnail, reason: { kind: "thumbnail", parent: row.sha256 } });
+      }
+    });
 
   // Tracks sha256 hashes processed in this run to avoid double-deletion when
   // multiple rules overlap (e.g. "image/*" and "*" could match the same blob).

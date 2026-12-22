@@ -15,6 +15,7 @@ import type { StorageRule } from "../../src/config/schema.ts";
 import { createPruneState, pruneStorage } from "../../src/prune/prune.ts";
 import type { IBlobStorage } from "../../src/storage/interface.ts";
 import { OperationMetrics } from "../../src/metrics/operations.ts";
+import { withBlobLock } from "../../src/storage/blob-lock.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
 import { insertReport, listAllReports } from "../../src/db/reports.ts";
 import { dismissReport } from "../../src/db/admin.ts";
@@ -68,6 +69,22 @@ for (const ownerless of [false, true]) {
     });
   });
 }
+
+Deno.test("pruning holds parent and thumbnail leases until both records are gone", async () => {
+  await withDb(async (db) => {
+    await seed(db, 2, 30 * DAY);
+    await insertMediaThumbnail(db, sha(0), sha(1));
+    const storage = recordingStorage();
+    const reads: Promise<boolean>[] = [];
+    storage.remove = (hash) => {
+      // Queue the same lookup a deduplicating upload makes while storage cleanup is in progress.
+      reads.push(withBlobLock(db, hash, async () => Boolean(await getBlob(db, hash))));
+      return Promise.resolve(true);
+    };
+    await pruneStorage(db, storage, [{ type: "*", expiration: "1 week" }], false);
+    assertEquals(await Promise.all(reads), [false, false]);
+  });
+});
 
 Deno.test("pruneStorage preserves thumbnail links on storage failure and retries missing parent files", async () => {
   await withDb(async (db) => {
