@@ -29,7 +29,7 @@ import {
 } from "../components/moderation.tsx";
 import { useToast } from "../components/toasts.tsx";
 
-/** Ban status of a hash that is not stored (banned blobs are always deleted). */
+/** Ban actions for a hash that is not stored. */
 function ModerationPanel({ status }: { status: BlobModerationStatus }) {
   const notify = useToast();
   const queryClient = useQueryClient();
@@ -207,10 +207,10 @@ export function BlobPage({ sha256 }: { sha256: string }) {
   });
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: adminQueryKeys.all });
-  // Banned blobs are deleted, so ban status is only shown for hashes that are not stored.
+  // A ban retains the file until it is cleaned up, so stored blobs carry their ban too.
   const moderation = useQuery({
     ...adminQueries.blobModeration(hash),
-    enabled: error instanceof AdminApiError && error.status === 404,
+    enabled: /^[0-9a-f]{64}$/.test(hash),
   });
   const reportAction = useMutation({
     mutationFn: (
@@ -287,6 +287,7 @@ export function BlobPage({ sha256 }: { sha256: string }) {
         <span className="font-mono break-all text-base-content">
           {blob.sha256}
         </span>
+        {moderation.data?.ban && <ModerationBadges status={moderation.data} />}
         <span>
           {blob.type ?? "unknown type"} · {formatBytes(blob.size)} · uploaded
           {" "}

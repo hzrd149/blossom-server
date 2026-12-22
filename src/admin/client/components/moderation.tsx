@@ -5,18 +5,25 @@ import {
   BAN_CATEGORIES,
   type BanBlobResultDto,
   type BanCategory,
+  type BanPubkeyResultDto,
   type BlobModerationStatus,
   isBanCategory,
   parseBlobRef,
 } from "../../contracts/moderation.ts";
 import { adminApi } from "../api/client.ts";
 import { adminQueryKeys } from "../api/queries.ts";
-import { ErrorAlert } from "./ui.tsx";
+import { Link } from "../router.tsx";
+import { ConfirmButton, ErrorAlert, HashLink } from "./ui.tsx";
 import { useToast } from "./toasts.tsx";
-import { safeNpub } from "./user.tsx";
+import { safeNpub, UserBadge } from "./user.tsx";
 
 export const plural = (count: number, word: string) =>
   `${count} ${word}${count === 1 ? "" : "s"}`;
+
+/** Skipped blobs listed in the ban result panel; the response holds up to 500. */
+const SKIPPED_ROWS = 50;
+/** Owner badges per listed blob before "and N more". */
+const ROW_OWNERS = 5;
 
 /** Parse an npub, nprofile, or hex pubkey; null when invalid. */
 export function parsePubkeyInput(value: string): string | null {
@@ -119,6 +126,113 @@ function Field(
   );
 }
 
+/** Summary of a completed user ban: the toast, or the headline of the result panel. */
+function banUserMessage(
+  content: "keep" | "remove" | "ban",
+  result: BanPubkeyResultDto,
+): string {
+  if (content === "remove") {
+    return `User banned. ${
+      plural(result.deleted.length, "stored blob")
+    } deleted. Reports retained.`;
+  }
+  if (content === "ban") {
+    return `User banned. ${
+      plural(result.banned.length, "blob")
+    } taken offline; files and reports retained.`;
+  }
+  return "User banned. Existing content was kept available.";
+}
+
+/**
+ * Replaces the ban form when the scope left content available, so the admin can check the
+ * owners of what stayed online. Links open in new tabs to keep this list open.
+ */
+function BanUserResult(
+  { result, content, widen, close }: {
+    result: BanPubkeyResultDto;
+    content: "ban" | "remove";
+    /** Re-run the same ban with scope `all`; omitted when it already used that scope or would reach nothing more. */
+    widen?: () => Promise<unknown>;
+    close: () => void;
+  },
+) {
+  const count = result.skippedCount;
+  const newTab = { target: "_blank", rel: "noreferrer" } as const;
+  return (
+    <div className="mt-3 flex flex-col gap-3">
+      <p className="text-sm font-semibold">{banUserMessage(content, result)}</p>
+      <div role="alert" className="alert alert-warning alert-soft text-sm">
+        <span>
+          {plural(count, "shared blob")} {count === 1 ? "was" : "were"}{" "}
+          left available.
+        </span>
+      </div>
+      <ul className="divide-y divide-base-300">
+        {result.skipped.slice(0, SKIPPED_ROWS).map((blob) => (
+          <li
+            key={blob.sha256}
+            className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm"
+          >
+            <HashLink hash={blob.sha256} newTab />
+            {blob.thumbnailOf && (
+              <span className="text-base-content/60">
+                thumbnail of <HashLink hash={blob.thumbnailOf} newTab />
+              </span>
+            )}
+            <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+              {blob.owners.length === 0 && (
+                <span className="text-base-content/60">no owner</span>
+              )}
+              {blob.owners.slice(0, ROW_OWNERS).map((owner) => (
+                <span key={owner} className="flex items-center gap-1">
+                  <Link
+                    to={`/users/${owner}`}
+                    className="hover:underline"
+                    {...newTab}
+                  >
+                    <UserBadge pubkey={owner} />
+                  </Link>
+                  {owner === result.pubkey && (
+                    <span className="badge badge-ghost badge-sm">banned</span>
+                  )}
+                </span>
+              ))}
+              {blob.owners.length > ROW_OWNERS && (
+                <span className="text-base-content/60">
+                  and {blob.owners.length - ROW_OWNERS} more
+                </span>
+              )}
+            </span>
+          </li>
+        ))}
+      </ul>
+      <p className="text-xs text-base-content/60">
+        {count > SKIPPED_ROWS && `Showing the first ${SKIPPED_ROWS}. `}
+        Preserved thumbnails stay available in every scope: ban or delete them
+        from their blob page.
+      </p>
+      <div className="modal-action mt-0">
+        <button type="button" className="btn btn-ghost" onClick={close}>
+          Close
+        </button>
+        {widen && (
+          <ConfirmButton
+            title="Include shared blobs?"
+            description={content === "remove"
+              ? "Permanently deletes the shared blobs for every owner, including owners who are not banned. This cannot be undone. Reports are retained."
+              : "Takes the shared blobs offline for every owner, including owners who are not banned. Files and reports are retained."}
+            confirmLabel="Include shared blobs"
+            onConfirm={widen}
+          >
+            Include shared blobs
+          </ConfirmButton>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function BanUserForm(
   { pubkey: fixed, close, onBanned }: {
     pubkey?: string;
@@ -133,38 +247,53 @@ function BanUserForm(
   const [note, setNote] = useState("");
   const [content, setContent] = useState<"keep" | "remove" | "ban">("ban");
   const [scope, setScope] = useState<"unique" | "all">("unique");
+  // The finished ban while its result replaces the form.
+  const [result, setResult] = useState<
+    {
+      outcome: BanPubkeyResultDto;
+      scope: "unique" | "all";
+    } | null
+  >(null);
   const pubkey = parsePubkeyInput(input);
   const ban = useMutation({
-    mutationFn: () =>
+    // The variable is the scope: "Include shared blobs" re-runs the same ban with `all`.
+    mutationFn: (nextScope: "unique" | "all") =>
       adminApi.banPubkey({
         pubkey: pubkey!,
         reason: reason ? reason as BanCategory : null,
         note,
         content,
-        scope,
+        scope: nextScope,
       }),
-    onSuccess: (result) => {
-      notify(
-        content === "remove"
-          ? `User banned. ${
-            plural(result.deleted.length, "stored blob")
-          } deleted. Reports retained.`
-          : content === "ban"
-          ? `User banned. ${
-            plural(result.banned.length, "blob")
-          } taken offline; files and reports retained.`
-          : "User banned. Existing content was kept available.",
-      );
+    onSuccess: (outcome, nextScope) => {
       onBanned?.();
-      close();
+      // Content the scope left available stays listed for review instead of closing.
+      if (outcome.skippedCount > 0) setResult({ outcome, scope: nextScope });
+      else {
+        notify(banUserMessage(content, outcome));
+        close();
+      }
     },
     onSettled: () =>
       queryClient.invalidateQueries({ queryKey: adminQueryKeys.all }),
   });
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (pubkey) ban.mutate();
+    if (pubkey) ban.mutate(scope);
   };
+  if (result && content !== "keep") {
+    // Scope `all` only adds the skipped blobs the user owns; owned rows are listed first.
+    const widenShared = result.scope === "unique" &&
+      result.outcome.skipped.some((blob) => blob.owned);
+    return (
+      <BanUserResult
+        result={result.outcome}
+        content={content}
+        widen={widenShared ? () => ban.mutateAsync("all") : undefined}
+        close={close}
+      />
+    );
+  }
   return (
     <form onSubmit={submit} className="mt-3 flex flex-col gap-3">
       <Field
@@ -218,7 +347,7 @@ function BanUserForm(
           label="Ownership scope"
           hint={scope === "all"
             ? "Includes shared blobs: every owner loses access to affected content."
-            : "Shared blobs and thumbnails used by other owners are left available."}
+            : "Shared blobs and thumbnails used by other owners are left available. Any Nostr key can make a blob shared by re-uploading it."}
         >
           <select
             className="select w-full"

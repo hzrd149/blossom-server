@@ -107,6 +107,32 @@ Deno.test("admin moderation: pubkey bans with keep and uniquely owned removal", 
   }
 });
 
+Deno.test("admin moderation: user ban reports skipped shared blobs with their owners", async () => {
+  const { db, json, store, cleanup } = await setup();
+  try {
+    const user = "c".repeat(64), other = "d".repeat(64);
+    await store(h(1), [user]);
+    await store(h(2), [user, other]);
+
+    // The default scope leaves the shared blob available, and the result names it with its owners.
+    const removed = await json("bans/pubkeys", "POST", { pubkey: user, content: "remove" });
+    assertEquals(removed.deleted, [h(1)]);
+    assertEquals(removed.skippedCount, 1);
+    assertEquals(removed.skipped, [{ sha256: h(2), owners: [user, other], thumbnailOf: null, owned: true }]);
+    assertEquals(await getBlob(db, h(1)), null);
+    assert(await getBlob(db, h(2)), "the shared blob is kept");
+
+    // Re-running with scope "all" reaches it, so there is nothing left to report.
+    const all = await json("bans/pubkeys", "POST", { pubkey: user, content: "remove", scope: "all" });
+    assertEquals(all.deleted, [h(2)]);
+    assertEquals(all.skipped, []);
+    assertEquals(all.skippedCount, 0);
+    assertEquals(await getBlob(db, h(2)), null);
+  } finally {
+    await cleanup();
+  }
+});
+
 Deno.test("admin moderation: default user content ban, explicit file cleanup, and unban restoration", async () => {
   const { db, app, storage, api, json, store, cleanup } = await setup();
   try {

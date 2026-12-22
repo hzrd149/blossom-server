@@ -226,7 +226,7 @@ for (const content of ["ban", "remove"] as const) {
     await withService(async (ctx) => {
       await storeSharedContent(ctx);
       const result = await ctx.service.banPubkey({ pubkey: P1, content, scope: "all" });
-      // Shared blobs follow; so does V's thumbnail because P1 owns it as a blob.
+      // Shared blobs follow; so does h(20), which P1 owns as a blob although it is h(21)'s thumbnail.
       assertEquals((content === "remove" ? result.deleted : result.banned).sort(), [h(1), h(2), h(4), h(7), h(20)]);
       // A thumbnail owned by another key, or serving an unaffected parent, stays available under every scope.
       assertEquals(result.skippedCount, 2);
