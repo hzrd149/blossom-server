@@ -10,6 +10,9 @@
   the ban dialog, so co-owners added by any key cannot silently keep content online.
 - Delete a blob's unused generated thumbnails with admin blob deletion and user-content deletion (`DELETE /admin/api/blobs/:sha256`,
   `DELETE /admin/api/users/:pubkey`).
+- Cut a `PUT /mirror` whose origin sends no data for `mirror.bodyIdleTimeout` (new, default 60 s) or exceeds `mirror.bodyTimeout`, end a mirror whose client
+  disconnects, and abandon a `PUT /upload` or `PUT /media` body stalled for `upload.bodyIdleTimeout` (new, default 60 s) with `408`, so none of them holds an
+  upload worker slot for as long as its connection stays open.
 
 ## 6.5.1 - 2026-12-21
 
