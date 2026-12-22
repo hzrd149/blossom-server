@@ -10,6 +10,7 @@ import {
   insertBlob,
   insertBlobRecord,
   insertMediaThumbnail,
+  touchBlob,
 } from "../../src/db/blobs.ts";
 import type { StorageRule } from "../../src/config/schema.ts";
 import { createPruneState, pruneStorage } from "../../src/prune/prune.ts";
@@ -83,6 +84,48 @@ Deno.test("pruning holds parent and thumbnail leases until both records are gone
     };
     await pruneStorage(db, storage, [{ type: "*", expiration: "1 week" }], false);
     assertEquals(await Promise.all(reads), [false, false]);
+  });
+});
+
+/** A store of two expired blobs whose second one is read while the first one is being removed, so after both were selected. */
+async function withReadAfterScan(accessed: boolean, fn: (db: Client, storage: IBlobStorage, touched: () => boolean) => Promise<void>) {
+  await withDb(async (db) => {
+    await seed(db, 2, 30 * DAY, { accessed });
+    const storage = recordingStorage();
+    const remove = storage.remove;
+    let read = false;
+    storage.remove = (hash, ext) => {
+      // The first removal runs under the lease, after the scan selected both blobs: the other one is read now.
+      if (!read) {
+        read = true;
+        return touchBlob(db, sha(1), Math.floor(Date.now() / 1000)).then(() => remove(hash, ext));
+      }
+      return remove(hash, ext);
+    };
+    await fn(db, storage, () => read);
+  });
+}
+
+for (const accessed of [true, false]) {
+  Deno.test(`prune keeps a candidate ${accessed ? "last accessed" : "uploaded"} 30 days ago that is read after the scan`, async () => {
+    await withReadAfterScan(accessed, async (db, storage, read) => {
+      const rules: StorageRule[] = [{ type: "*", expiration: "1 week" }];
+      assertEquals(await pruneStorage(db, storage, rules, false), { deleted: 1, errors: 0 });
+      assertEquals(read(), true);
+      assertEquals(await blobHashes(db), [sha(1)]);
+
+      // The read is what keeps it: a later cycle, selecting it afresh, finds it recent.
+      assertEquals(await pruneStorage(db, storage, rules, false), { deleted: 0, errors: 0 });
+      assertEquals(await blobHashes(db), [sha(1)]);
+    });
+  });
+}
+
+Deno.test("prune still removes a candidate read after the scan under upload-based retention", async () => {
+  await withReadAfterScan(true, async (db, storage, read) => {
+    assertEquals(await pruneStorage(db, storage, [{ type: "*", expiration: "1 week", basis: "uploaded" }], false), { deleted: 2, errors: 0 });
+    assertEquals(read(), true);
+    assertEquals(await blobHashes(db), []);
   });
 });
 

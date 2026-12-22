@@ -22,7 +22,7 @@ import {
   type BlobPruneRecord,
   countOwners,
   deleteBlob,
-  getBlob,
+  getBlobRetention,
   getBlobsForPrune,
   getOwnerlessBlobCandidates,
   isThumbnailOfStoredBlob,
@@ -157,10 +157,13 @@ export async function pruneStorage(
   /** Delete a blob plus its generated thumbnails (or only report them in a dry run). */
   const removeBlob = (row: BlobPruneRecord | OwnerlessScanRecord, reason: PruneReason) =>
     withBlobDeletionLocks(db, row.sha256, async (linked) => {
-      // The scan precedes lease acquisition. Skip stale candidates after a concurrent upload.
-      const current = await getBlob(db, row.sha256);
+      // The scan precedes lease acquisition. Skip stale candidates after a concurrent upload or read.
+      const current = await getBlobRetention(db, row.sha256);
       if (!current || current.type !== row.type || await isThumbnailOfStoredBlob(db, row.sha256)) return;
       if ("uploaded" in row && current.uploaded !== row.uploaded) return;
+      // A read or a verified re-upload after the scan moves `accessed`. Under access-based retention
+      // the scanned value no longer decides expiry, so the blob is left for a later cycle.
+      if ("accessed" in row && reason.kind === "rule" && rules[reason.ruleIndex].basis !== "uploaded" && current.accessed !== row.accessed) return;
       if (await countOwners(db, row.sha256) !== ("owners" in row ? row.owners.length : 0)) return;
       const thumbnails = [];
       for (const thumbnail of linked) {
