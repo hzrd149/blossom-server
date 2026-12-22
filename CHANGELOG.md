@@ -5,7 +5,7 @@
 ### Patch Changes
 
 - Store a blob's bytes once per SHA-256: re-uploading them through `PUT /upload` or `/media` with a different `Content-Type` no longer leaves a second file that
-  `DELETE`, pruning, and moderation cannot remove, and answers `200` with the stored descriptor.
+  `DELETE`, pruning, and moderation cannot remove, answers `200` with the stored descriptor, and a reused thumbnail's `thumb` URL now carries the stored type.
 - Report the shared blobs and thumbnails that a `unique` admin user ban leaves available, with their owners, in the `POST /admin/api/bans/pubkeys` result and
   the ban dialog, so co-owners added by any key cannot silently keep content online.
 - Delete a blob's unused generated thumbnails with admin blob deletion and user-content deletion (`DELETE /admin/api/blobs/:sha256`,
