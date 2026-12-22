@@ -1,4 +1,3 @@
-import { type BlobRecord, getMediaThumbnailsForParent } from "../db/blobs.ts";
 import type { Client } from "@libsql/client";
 
 // Main-thread lifecycle leases, shared by every runtime using this Client.
@@ -26,20 +25,4 @@ export function withBlobLocks<T>(db: Client, hashes: Iterable<string>, action: (
   const ordered = [...new Set(hashes)].sort();
   const acquire = (index: number): Promise<T> => index === ordered.length ? action() : withBlobLock(db, ordered[index], () => acquire(index + 1));
   return acquire(0);
-}
-
-/** A link may change while waiting. Retry in sorted order if a new thumbnail needs a lease. */
-export async function withBlobDeletionLocks<T>(db: Client, hash: string, action: (thumbnails: BlobRecord[]) => Promise<T>): Promise<T> {
-  const hashes = new Set([hash]);
-  while (true) {
-    const result = await withBlobLocks(db, hashes, async () => {
-      const thumbnails = await getMediaThumbnailsForParent(db, hash);
-      if (thumbnails.some((thumbnail) => !hashes.has(thumbnail.sha256))) {
-        for (const thumbnail of thumbnails) hashes.add(thumbnail.sha256);
-        return null;
-      }
-      return { value: await action(thumbnails) };
-    });
-    if (result) return result.value;
-  }
 }

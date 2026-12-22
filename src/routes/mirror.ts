@@ -25,7 +25,8 @@
  *         - Auth present + 0 x tags → 403 (x tag is REQUIRED for PUT /mirror)
  *         - Auth present + x tags present but none matches hash → 403
  *  13b. Downloaded hash banned → 403
- *  14.  Dedup guard: if blob already exists, skip rename, add owner, return descriptor
+ *  14.  Dedup guard, under the hash's lease: if the blob is stored, discard the staged
+ *       bytes, grant ownership and return the stored descriptor
  *  15.  Atomic Deno.rename(tmpPath → <storageDir>/<hash>[.<ext>])
  *  16.  insertBlob() — metadata write
  *  17.  Return BlobDescriptor JSON 200
@@ -49,6 +50,7 @@ import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { debug } from "../middleware/debug.ts";
 import { errorResponse } from "../middleware/errors.ts";
+import { withBlobLock } from "../storage/blob-lock.ts";
 import type { IBlobStorage, WriteSession } from "../storage/interface.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
 import { BODY_IDLE_TIMEOUT_ERROR, BODY_TOTAL_TIMEOUT_ERROR, byteCapGuard, withBodyDeadline } from "../utils/streams.ts";
@@ -575,16 +577,24 @@ export function buildMirrorRouter(
     // Use one lookup for both existence and descriptor data. A separate
     // hasBlob() check creates a race where the row can disappear after the temp
     // file is discarded but before getBlob() returns.
-    const existing = await getBlob(db, hash);
-    if (existing) {
+    // The lease covers the re-read and the ownership grant, so a DELETE or prune
+    // of this hash in this process cannot remove the row and its file in between
+    // and leave a re-created row without its file. A row that is already gone
+    // falls through and the verified bytes are committed below.
+    const existing = await withBlobLock(db, hash, async () => {
+      const stored = await getBlob(db, hash);
+      if (!stored) return null;
       await storage.abortWrite(session).catch(() => {});
+      if (auth && !(await isOwner(db, hash, auth.pubkey))) {
+        await insertBlob(db, stored, auth.pubkey);
+      }
+      return stored;
+    });
+    if (existing) {
       debug(
         debugPrefix,
         `dedup hit — returning existing blob ${hash.slice(0, 8)}`,
       );
-      if (auth && !(await isOwner(db, hash, auth.pubkey))) {
-        await insertBlob(db, existing, auth.pubkey);
-      }
       const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
       const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
       const type = existing.type ?? "application/octet-stream";

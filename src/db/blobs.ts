@@ -389,6 +389,34 @@ export interface PruneCursor {
   sha256: string;
 }
 
+/** What a prune recheck compares its scanned candidate with: the stored type, the first upload and the last access. */
+export interface BlobRetention {
+  type: string | null;
+  uploaded: number;
+  /** Unix timestamp from the accessed table, or null if the blob has never been accessed. */
+  accessed: number | null;
+}
+
+/** Fresh retention fields for one stored blob, read in one statement. Null when no row is stored. */
+export async function getBlobRetention(
+  db: Client,
+  sha256: string,
+): Promise<BlobRetention | null> {
+  const rs = await db.execute({
+    sql: `SELECT b.type, b.uploaded, a.timestamp
+          FROM blobs b LEFT JOIN accessed a ON a.blob = b.sha256
+          WHERE b.sha256 = ?`,
+    args: [sha256],
+  });
+  const row = rs.rows[0];
+  if (!row) return null;
+  return {
+    type: row[0] as string | null,
+    uploaded: row[1] as number,
+    accessed: row[2] as number | null,
+  };
+}
+
 export async function getBlobsForPrune(
   db: Client,
   cutoff: number,
