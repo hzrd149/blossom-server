@@ -1,5 +1,12 @@
 # blossom-server
 
+## Unreleased
+
+### Patch Changes
+
+- Keep a blob's last-access time from moving backwards when another owner re-uploads or mirrors it through `PUT /upload`, `PUT /mirror`, or
+  `PUT /media`, so `basis: accessed` retention rules no longer prune recently read blobs.
+
 ## 6.5.1 - 2026-12-21
 
 ### Patch Changes
