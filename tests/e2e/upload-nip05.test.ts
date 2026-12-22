@@ -159,7 +159,7 @@ Deno.test({
         body: JSON.stringify({ url: "https://1.1.1.1/blob" }),
       });
       globalThis.fetch = originalFetch;
-      assertEquals(memberMirror.status, 200);
+      assertEquals(memberMirror.status, 201);
       assertEquals((await memberMirror.json()).sha256, mirroredHash);
 
       // HEAD /media — member 200, stranger 401 (media.requirePubkeyInRule)

@@ -21,12 +21,12 @@
  *  12.  Await { hash, size } from worker
  *  13.  BUD-11 x-tag verification (post-hash, strict):
  *         - Auth present + 0 x tags → 403 (x tag is REQUIRED for PUT /mirror)
- *         - Auth present + x tags present but none matches hash → 403
+ *         - Auth present + x tags present but none matches hash → 409
  *  13b. Downloaded hash banned → 403
- *  14.  Dedup guard: if blob already exists, skip rename, add owner, return descriptor
+ *  14.  Dedup guard: if blob already exists, skip rename, add owner, return descriptor with 200
  *  15.  Atomic Deno.rename(tmpPath → <storageDir>/<hash>[.<ext>])
  *  16.  insertBlob() — metadata write
- *  17.  Return BlobDescriptor JSON 200
+ *  17.  Return BlobDescriptor JSON 201
  *
  * Spam / overload protection layers:
  *   L1 — Pre-fetch pool check: no TCP connection opened when workers are full
@@ -562,7 +562,7 @@ export function buildMirrorRouter(
         );
         return errorResponse(
           ctx,
-          403,
+          409,
           `Auth token does not authorize mirroring blob ${hash}`,
         );
       }
@@ -662,6 +662,7 @@ export function buildMirrorRouter(
           tags: blobRecord.nip94,
         }),
       } satisfies BlobDescriptor,
+      201,
     );
   });
 
