@@ -15,7 +15,7 @@ import { Hono } from "@hono/hono";
 import type { Client } from "@libsql/client";
 import { extension as extFromMime } from "@std/media-types";
 import type { IBlobStorage } from "../storage/interface.ts";
-import { countOwners, deleteBlob, getBlob, getMediaThumbnailsForParent, isOwner, removeOwner } from "../db/blobs.ts";
+import { countOwners, deleteBlob, getBlob, getMediaThumbnailsForParent, isOwner, isThumbnailOfStoredBlob, removeOwner } from "../db/blobs.ts";
 import { requireAuth, requireXTag } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
@@ -77,6 +77,13 @@ export function buildDeleteRouter(
 
       if (remaining > 0) {
         // Other owners still hold references — leave the blob in place
+        return ctx.body(null, 204);
+      }
+
+      // Generated thumbnails are intentionally ownerless (005_media_thumbnails.sql)
+      // and are removed together with their parent blob. The parent still holds a
+      // reference, so deleting "the last" owner row never purges the file.
+      if (await isThumbnailOfStoredBlob(db, hash)) {
         return ctx.body(null, 204);
       }
     }

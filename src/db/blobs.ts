@@ -335,6 +335,18 @@ export async function getMediaThumbnailsForParent(
   }));
 }
 
+/** True when the hash is the generated thumbnail of a stored (non-deleted) parent blob. */
+export async function isThumbnailOfStoredBlob(db: Client, sha256: string): Promise<boolean> {
+  const rs = await db.execute({
+    sql: `SELECT EXISTS (
+            SELECT 1 FROM media_thumbnails mt
+            JOIN blobs p ON p.sha256 = mt.parent_sha256
+            WHERE mt.thumbnail_sha256 = ?)`,
+    args: [sha256],
+  });
+  return Number(rs.rows[0][0]) === 1;
+}
+
 /** Check whether a pubkey is an owner of a blob. */
 export async function isOwner(
   db: Client,
