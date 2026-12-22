@@ -15,7 +15,7 @@
  */
 
 import type { Client } from "@libsql/client";
-import { withBlobDeletionLocks } from "../storage/blob-lock.ts";
+import { withBlobDeletionLocks } from "../storage/blob-deletion.ts";
 import type { StorageRule } from "../policy/rule-schema.ts";
 import type { IBlobStorage } from "../storage/interface.ts";
 import {

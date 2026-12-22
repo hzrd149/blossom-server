@@ -11,7 +11,7 @@
  * on-disk filename.
  */
 
-import { withBlobDeletionLocks } from "../storage/blob-lock.ts";
+import { withBlobDeletionLocks } from "../storage/blob-deletion.ts";
 import { Hono } from "@hono/hono";
 import type { Client } from "@libsql/client";
 import { extension as extFromMime } from "@std/media-types";
