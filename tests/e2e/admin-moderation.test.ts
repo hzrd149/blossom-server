@@ -72,7 +72,7 @@ Deno.test("admin moderation: pubkey bans with keep and uniquely owned removal", 
     assertEquals((await invalid.json()).issues[0].path, "pubkey");
 
     const kept = await json("bans/pubkeys", "POST", { pubkey: npubEncode(user), reason: "spam", note: " noisy ", content: "keep" });
-    assertEquals(kept, { pubkey: user, removedOwnership: 0, deleted: [], banned: [] });
+    assertEquals(kept, { pubkey: user, removedOwnership: 0, deleted: [], banned: [], skipped: [], skippedCount: 0 });
     assert(runtime.moderation.isPubkeyBanned(user));
     const list = await json("bans/pubkeys?q=noisy");
     assertEquals(list.total, 1);

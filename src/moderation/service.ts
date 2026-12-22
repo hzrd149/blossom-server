@@ -18,6 +18,7 @@ import {
   type ModerationDatabase,
   type Page,
   type PageQuery,
+  type SkippedBlobRecord,
 } from "../db/moderation/index.ts";
 import { mimeToExt } from "../utils/mime.ts";
 
@@ -45,6 +46,13 @@ export interface BanPubkeyResult {
   /** Hashes whose records were deleted. */
   deleted: string[];
   banned: string[];
+  /**
+   * Blobs the scope left available, with their owners: shared blobs under `unique`, and
+   * generated thumbnails that have an owner or serve an unaffected parent in both scopes.
+   * The first 500; `skippedCount` is exact.
+   */
+  skipped: SkippedBlobRecord[];
+  skippedCount: number;
 }
 
 export interface BanBlobInput {
@@ -105,19 +113,23 @@ export class ModerationService {
     await this.database.upsertBannedPubkey({ pubkey, reason, note: input.note?.trim() || null });
     this.bannedPubkeys.add(pubkey);
 
-    const result: BanPubkeyResult = { pubkey, removedOwnership: 0, deleted: [], banned: [] };
+    const result: BanPubkeyResult = { pubkey, removedOwnership: 0, deleted: [], banned: [], skipped: [], skippedCount: 0 };
     if (content !== "keep") {
-      const { affected: hashes } = await this.database.listUserContent(pubkey, scope);
+      const { affected, skipped } = await this.database.listUserContent(pubkey, scope);
+      result.skipped = skipped.items;
+      result.skippedCount = skipped.total;
       if (content === "ban") {
-        await this.database.upsertBannedBlobs(hashes.map((sha256) => ({ sha256, category: reason ?? "other", note: input.note?.trim() || null })));
-        result.banned = hashes;
+        await this.database.upsertBannedBlobs(affected.map((sha256) => ({ sha256, category: reason ?? "other", note: input.note?.trim() || null })));
+        result.banned = affected;
       } else {
-        for (const hash of hashes) {
+        for (const hash of affected) {
           if (await this.removeContent(hash)) result.deleted.push(hash);
         }
       }
     }
-    console.log(`[moderation] Banned pubkey ${pubkey} (content=${content}, scope=${scope}, banned=${result.banned.length}, deleted=${result.deleted.length})`);
+    console.log(
+      `[moderation] Banned pubkey ${pubkey} (content=${content}, scope=${scope}, banned=${result.banned.length}, deleted=${result.deleted.length}, skipped=${result.skippedCount})`,
+    );
     return result;
   }
 
