@@ -2,8 +2,9 @@
  * Remove a stored blob for every owner: its database record, its storage file, and its
  * generated thumbnails (records and files). Mirrors DELETE /:sha256 once the last owner is
  * gone. A thumbnail is kept when it still has owners (the same bytes uploaded directly) or is
- * also the thumbnail of another stored blob. Independent of src/admin so moderation works
- * without the console.
+ * also the thumbnail of another stored blob. Reached through
+ * ModerationService.purgeStored (admin force-delete); independent of src/admin so moderation
+ * works without the console.
  */
 
 import type { ModerationDatabase } from "../db/moderation/index.ts";

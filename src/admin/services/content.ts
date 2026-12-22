@@ -80,11 +80,14 @@ export function createContentService(db: ManagementDatabase, storage: IBlobStora
         },
       };
     },
-    /** Preserve existing force-delete semantics: removes the blob for every owner. */
+    /**
+     * Removes the blob for every owner, with the generated thumbnails that no owner or other
+     * stored blob still uses. A hash without a record keeps the bare-file removal, so deleting
+     * an unknown hash behaves as before.
+     */
     async forceDelete(hash: string): Promise<void> {
-      const blob = await db.getBlob(hash);
-      await db.deleteBlob(hash);
-      await storage.remove(hash, blob ? mimeToExt(blob.type) : "").catch((err) => {
+      if ((await runtime.moderation.purgeStored(hash)).includes(hash)) return;
+      await storage.remove(hash, "").catch((err) => {
         console.warn(`[admin] Failed to remove blob ${hash} from storage:`, err);
       });
     },

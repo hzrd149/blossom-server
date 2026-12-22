@@ -20,6 +20,7 @@ import {
   type PageQuery,
   type SkippedBlobRecord,
 } from "../db/moderation/index.ts";
+import { removeStoredBlob } from "./remove-blob.ts";
 import { mimeToExt } from "../utils/mime.ts";
 
 /** Invalid input to a moderation operation (maps to HTTP 400). */
@@ -182,6 +183,16 @@ export class ModerationService {
         if (await this.removeContent(hash)) deleted++;
       }
     }
+  }
+
+  /**
+   * Remove a stored blob for every owner, with the generated thumbnails that no owner or
+   * other stored blob still uses. Records go before files; storage failures are logged.
+   * Returns the hashes whose records were removed (the blob and its thumbnails); none when
+   * the hash has no record.
+   */
+  purgeStored(sha256: string): Promise<string[]> {
+    return removeStoredBlob(this.database, this.storage, sha256);
   }
 
   private async removeContent(sha256: string): Promise<boolean> {

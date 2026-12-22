@@ -270,7 +270,7 @@ export function BlobPage({ sha256 }: { sha256: string }) {
             />
             <ConfirmButton
               title="Delete this blob?"
-              description={`The blob is removed for all ${blob.owners.length} owner(s) and deleted from storage. This cannot be undone.`}
+              description={`The blob is removed for all ${blob.owners.length} owner(s) and deleted from storage, together with its generated thumbnails that no owner or other blob still uses. This cannot be undone.`}
               confirmLabel="Delete blob"
               confirmText="delete"
               onConfirm={async () => {
