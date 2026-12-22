@@ -141,6 +141,21 @@ Deno.test("a full re-upload still refreshes the accessed basis", async () => {
   });
 });
 
+Deno.test("insertBlob never grants ownership of a linked thumbnail", async () => {
+  await withDb(async (db) => {
+    await seed(db, 2, HOUR);
+    await insertMediaThumbnail(db, sha(0), sha(1));
+    await insertBlob(db, (await getBlob(db, sha(1)))!, "a".repeat(64));
+    await insertBlob(db, (await getBlob(db, sha(0)))!, "a".repeat(64));
+
+    // The thumbnail keeps its only owner; the unlinked parent gains the new one.
+    const thumbnailOwners = await db.execute({ sql: "SELECT pubkey FROM owners WHERE blob = ?", args: [sha(1)] });
+    assertEquals(thumbnailOwners.rows.map((row) => row[0]), ["f".repeat(64)]);
+    const parentOwners = await db.execute({ sql: "SELECT pubkey FROM owners WHERE blob = ? ORDER BY pubkey", args: [sha(0)] });
+    assertEquals(parentOwners.rows.map((row) => row[0]), ["a".repeat(64), "f".repeat(64)]);
+  });
+});
+
 for (const basis of ["accessed", "uploaded"] as const) {
   Deno.test(`mixed-basis rules preserve first-match ${basis} policy and advance bounded cursors`, async () => {
     await withDb(async (db) => {

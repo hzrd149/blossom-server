@@ -17,7 +17,7 @@ import { join } from "@std/path";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import type { NostrEvent } from "nostr-tools";
 import type { Client } from "@libsql/client";
-import { countOwners, deleteBlob, getBlob, getBlobsForPrune, isOwner } from "../../src/db/blobs.ts";
+import { countOwners, deleteBlob, getBlob, getBlobsForPrune, insertBlobRecord, insertMediaThumbnail, isOwner } from "../../src/db/blobs.ts";
 import { initDb } from "../../src/db/client.ts";
 import { createServerRuntime, stopServerRuntime } from "../../src/runtime.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
@@ -1209,6 +1209,32 @@ Deno.test({
     assertEquals(await isOwner(db, hash, pk), false);
     assertEquals(await storedFiles(hash), [hash]);
     assertEquals(await stagingEntries(), []);
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: re-uploading a linked thumbnail's exact bytes does not grant ownership",
+  async fn() {
+    const bytes = new TextEncoder().encode("linked thumbnail bytes");
+    const hash = await sha256Hex(bytes);
+    const parent = await sha256Hex(new TextEncoder().encode("linked thumbnail parent"));
+
+    // A generated thumbnail is stored without owners and linked to its parent.
+    const session = await storage.beginWrite(bytes.byteLength);
+    const writer = session.writable.getWriter();
+    await writer.write(bytes);
+    await writer.close();
+    await storage.commitWrite(session, hash, "webp");
+    await insertBlobRecord(db, { sha256: parent, size: 1, type: "image/png", uploaded: 1_700_000_000, nip94: null });
+    await insertBlobRecord(db, { sha256: hash, size: bytes.byteLength, type: "image/webp", uploaded: 1_700_000_000, nip94: null });
+    await insertMediaThumbnail(db, parent, hash);
+
+    // Thumbnail bytes are public, so possessing them says nothing about having uploaded the blob.
+    const res = await dedupPut(hash, { body: bytes, contentLength: bytes.byteLength });
+    assertEquals(res.status, 200);
+    await res.body?.cancel();
+    assertEquals(await countOwners(db, hash), 0);
   },
   ...testOpts,
 });

@@ -71,6 +71,9 @@ export async function hasBlob(db: Client, sha256: string): Promise<boolean> {
  * stored record for a dedup grant to leave it untouched. `blobs` stays
  * `INSERT OR IGNORE`, so `blob.uploaded` never rewrites first-upload time.
  *
+ * No owner row is created for a blob currently linked as a thumbnail: its
+ * bytes are public, so possessing them proves nothing about having uploaded it.
+ *
  * `ownerUploaded` is when this pubkey gained ownership; for dedup grants on an
  * existing blob it must be the current time, not the blob's first upload time.
  */
@@ -93,8 +96,9 @@ export async function insertBlob(
         ],
       },
       {
-        sql: `INSERT OR IGNORE INTO owners (blob, pubkey, uploaded) VALUES (?, ?, ?)`,
-        args: [blob.sha256, uploaderPubkey, ownerUploaded],
+        sql: `INSERT OR IGNORE INTO owners (blob, pubkey, uploaded)
+              SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM media_thumbnails mt WHERE mt.thumbnail_sha256 = ?)`,
+        args: [blob.sha256, uploaderPubkey, ownerUploaded, blob.sha256],
       },
       {
         sql: `INSERT INTO accessed (blob, timestamp) VALUES (?, ?)
