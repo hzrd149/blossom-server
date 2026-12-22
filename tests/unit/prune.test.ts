@@ -2,7 +2,15 @@ import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import type { Client } from "@libsql/client";
 import { initDb } from "../../src/db/client.ts";
-import { getBlob, getBlobsForPrune, getMediaThumbnailsForParent, getOwnerlessBlobCandidates, insertBlob, insertMediaThumbnail } from "../../src/db/blobs.ts";
+import {
+  getBlob,
+  getBlobsForPrune,
+  getMediaThumbnailsForParent,
+  getOwnerlessBlobCandidates,
+  insertBlob,
+  insertBlobRecord,
+  insertMediaThumbnail,
+} from "../../src/db/blobs.ts";
 import type { StorageRule } from "../../src/config/schema.ts";
 import { createPruneState, pruneStorage } from "../../src/prune/prune.ts";
 import type { IBlobStorage } from "../../src/storage/interface.ts";
@@ -87,6 +95,28 @@ Deno.test("pruneStorage preserves thumbnail links on storage failure and retries
     } finally {
       await Deno.remove(dir, { recursive: true });
     }
+  });
+});
+
+Deno.test("prune skips a linked ownerless thumbnail for rule expiry and ownerless cleanup", async () => {
+  await withDb(async (db) => {
+    const now = Math.floor(Date.now() / 1000);
+
+    // Fresh owned parent with an old ownerless linked thumbnail — the state the
+    // DELETE guard leaves behind when a claimant removes their owners row.
+    await insertBlob(db, { sha256: sha(0), size: 10, type: "image/png", uploaded: now, nip94: null }, "f".repeat(64));
+    await insertBlobRecord(db, { sha256: sha(1), size: 10, type: "image/webp", uploaded: now - 30 * DAY, nip94: null });
+    await insertMediaThumbnail(db, sha(0), sha(1));
+
+    // Rule expiry skips the linked thumbnail; ownerless cleanup refuses it while the link exists.
+    assertEquals(await pruneStorage(db, recordingStorage(), [{ type: "*", expiration: "1 week" }], true), { deleted: 0, errors: 0 });
+    assertEquals((await getBlob(db, sha(1)))?.sha256, sha(1));
+
+    // Once the link row is gone and no owner remains, ownerless cleanup collects it.
+    await db.execute({ sql: "DELETE FROM media_thumbnails WHERE parent_sha256 = ?", args: [sha(0)] });
+    await db.execute("DELETE FROM owners");
+    assertEquals(await pruneStorage(db, recordingStorage(), [], true), { deleted: 2, errors: 0 });
+    assertEquals(await getBlob(db, sha(1)), null);
   });
 });
 
