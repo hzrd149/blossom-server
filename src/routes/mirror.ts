@@ -150,20 +150,26 @@ const DEFAULT_MIRROR_NETWORK: MirrorNetwork = {
 /**
  * Single validated fetch attempt with the connect-timeout race. The timeout
  * covers both DNS validation and receipt of response headers.
+ *
+ * `requestSignal` is the client's own request signal: when it aborts (the
+ * client dropped its connection), the origin fetch is aborted with it.
  */
 async function fetchWithConnectTimeout(
   url: URL,
   connectTimeoutMs: number,
   network: MirrorNetwork,
+  requestSignal?: AbortSignal,
 ): Promise<Response> {
   const connectAbort = new AbortController();
+  // The caller's request signal is chained in: a client that drops its connection ends the origin fetch, here and for the body read later.
+  const signal = requestSignal ? AbortSignal.any([connectAbort.signal, requestSignal]) : connectAbort.signal;
   const fetchPromise = (async () => {
     const ssrfError = await checkSsrf(url.hostname, network.lookup);
     if (ssrfError) throw new MirrorFetchError(400, ssrfError);
-    if (connectAbort.signal.aborted) throw connectAbort.signal.reason;
+    if (signal.aborted) throw signal.reason;
     return await network.fetch(url.toString(), {
       redirect: "manual",
-      signal: connectAbort.signal,
+      signal,
     });
   })();
   if (connectTimeoutMs <= 0) return await fetchPromise;
@@ -187,11 +193,12 @@ async function fetchWithConnectTimeout(
   }
 }
 
-/** Fetch a mirror origin while re-validating every redirect destination. */
+/** Fetch a mirror origin while re-validating every redirect destination. `requestSignal` aborts every hop when the client disconnects. */
 export async function fetchMirrorOrigin(
   initialUrl: URL,
   connectTimeoutMs: number,
   network: MirrorNetwork = DEFAULT_MIRROR_NETWORK,
+  requestSignal?: AbortSignal,
 ): Promise<Response> {
   let currentUrl = initialUrl;
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
@@ -199,6 +206,7 @@ export async function fetchMirrorOrigin(
       currentUrl,
       connectTimeoutMs,
       network,
+      requestSignal,
     );
     if (!REDIRECT_STATUSES.has(response.status)) return response;
 
@@ -346,6 +354,8 @@ export function buildMirrorRouter(
       originResponse = await fetchMirrorOrigin(
         mirrorUrl,
         config.mirror.connectTimeout,
+        DEFAULT_MIRROR_NETWORK,
+        ctx.req.raw.signal,
       );
       const t1 = Date.now();
       debug(

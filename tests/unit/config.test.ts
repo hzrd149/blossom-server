@@ -241,3 +241,31 @@ Deno.test("ConfigSchema: nip05Domains accepts IDN domains and normalizes to the 
 
   assertEquals(config.storage.rules[0].nip05Domains, ["xn--bcher-kva.example", "xn--bcher-kva.example", "example.org"]);
 });
+
+Deno.test("ConfigSchema: mirror body timeout defaults", () => {
+  const { mirror } = ConfigSchema.parse({});
+
+  assertEquals(mirror.bodyIdleTimeout, 60_000);
+  assertEquals(mirror.bodyTimeout, 0);
+  assertEquals(ConfigSchema.parse({ mirror: { bodyIdleTimeout: 0 } }).mirror.bodyIdleTimeout, 0, "0 disables the idle bound");
+});
+
+Deno.test("ConfigSchema: a deprecated mirror.fetchTimeout leaves the body timeouts at their defaults", () => {
+  const { mirror } = ConfigSchema.parse({ mirror: { fetchTimeout: 5000 } });
+
+  assertEquals(mirror.bodyIdleTimeout, 60_000);
+  assertEquals(mirror.bodyTimeout, 0);
+  assertEquals("fetchTimeout" in mirror, false);
+});
+
+Deno.test("ConfigSchema: mirror body timeouts reject values setTimeout cannot delay", () => {
+  for (const key of ["bodyIdleTimeout", "bodyTimeout"]) {
+    const tooLarge = ConfigSchema.safeParse({ mirror: { [key]: 2_147_483_648 } });
+    assertEquals(tooLarge.success, false, key);
+    assertEquals(tooLarge.error?.issues[0].message.includes("2147483647"), true);
+
+    assertEquals(ConfigSchema.safeParse({ mirror: { [key]: -1 } }).success, false, `${key} rejects negatives`);
+    assertEquals(ConfigSchema.safeParse({ mirror: { [key]: 500.5 } }).success, false, `${key} rejects fractions`);
+    assertEquals(ConfigSchema.safeParse({ mirror: { [key]: 2_147_483_647 } }).success, true, `${key} accepts the limit`);
+  }
+});
