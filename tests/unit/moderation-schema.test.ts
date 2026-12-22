@@ -11,10 +11,12 @@ Deno.test("ban categories match NIP-56 report types", () => {
 });
 
 Deno.test("normalizePubkey accepts hex and npub", () => {
+  const npub = npubEncode(PUBKEY);
   assertEquals(normalizePubkey(PUBKEY.toUpperCase()), PUBKEY);
-  assertEquals(normalizePubkey(npubEncode(PUBKEY)), PUBKEY);
-  assertEquals(normalizePubkey(npubEncode(PUBKEY).toUpperCase()), PUBKEY);
-  assertEquals(normalizePubkey(npubEncode(PUBKEY).slice(0, -1) + "q"), null); // bad checksum
+  assertEquals(normalizePubkey(npub), PUBKEY);
+  assertEquals(normalizePubkey(npub.toUpperCase()), PUBKEY);
+  const replacement = npub.endsWith("q") ? "p" : "q";
+  assertEquals(normalizePubkey(npub.slice(0, -1) + replacement), null); // bad checksum
   assertEquals(normalizePubkey("npub1abc"), null);
   assertEquals(normalizePubkey("xyz"), null);
 });
