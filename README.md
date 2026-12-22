@@ -197,9 +197,11 @@ Compose example and NixOS module enable this safeguard automatically; direct sou
 | `upload.maxSize`                  | `2147483648`     | Maximum upload size in bytes (2 GB)                                                                                    |
 | `upload.workers`                  | `0`              | Upload worker threads (0 = one per CPU core)                                                                           |
 | `upload.requirePubkeyInRule`      | `false`          | Reject uploads unless the uploader's pubkey appears in a storage rule                                                  |
+| `upload.bodyIdleTimeout`          | `60000`          | Timeout (ms) without request-body data before a `PUT /upload` or `PUT /media` is abandoned with `408`; 0 = no limit    |
 | `mirror.enabled`                  | `true`           | Enable `PUT /mirror` (BUD-04)                                                                                          |
 | `mirror.connectTimeout`           | `30000`          | Timeout (ms) to connect to the origin; 0 = no limit                                                                    |
-| `mirror.bodyTimeout`              | `0`              | Timeout (ms) for full body transfer from origin; 0 = no limit                                                          |
+| `mirror.bodyIdleTimeout`          | `60000`          | Timeout (ms) without body data from the origin before the mirror is abandoned with `502`; 0 = no limit                 |
+| `mirror.bodyTimeout`              | `0`              | Timeout (ms) for the full body transfer from the origin; 0 = no total limit                                            |
 | `delete.requireAuth`              | `true`           | Require Nostr auth for deletes                                                                                         |
 | `list.enabled`                    | `false`          | Enable `GET /list/:pubkey` (BUD-02); disabled by default                                                               |
 | `list.requireAuth`                | `false`          | Require Nostr auth for list requests                                                                                   |
@@ -338,6 +340,9 @@ Example event (before signing):
 | Method | Path      | Auth       | Description                                                                                    |
 | ------ | --------- | ---------- | ---------------------------------------------------------------------------------------------- |
 | `PUT`  | `/mirror` | Required\* | Fetch a remote blob and store it locally. JSON body: `{ "url": "https://..." }`. SSRF-guarded. |
+
+An origin that sends no data for `mirror.bodyIdleTimeout` (default 60 s) is answered `502` with `X-Reason`, which frees the upload worker slot the mirror was
+holding.
 
 ### Media Endpoint (BUD-05)
 

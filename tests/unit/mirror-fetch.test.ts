@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertInstanceOf, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertInstanceOf, assertRejects, assertStrictEquals, assertStringIncludes } from "@std/assert";
 import { fetchMirrorOrigin, MirrorFetchError, type MirrorNetwork } from "../../src/routes/mirror.ts";
 
 function literalNetwork(
@@ -191,4 +191,46 @@ Deno.test("fetchMirrorOrigin applies connect timeout to DNS lookup", async () =>
     "within 5ms",
   );
   assertEquals(fetched, false);
+});
+
+Deno.test("fetchMirrorOrigin forwards the request signal to every hop", async () => {
+  const controller = new AbortController();
+  const signals: (AbortSignal | null | undefined)[] = [];
+  let lastHopStarted!: () => void;
+  const started = new Promise<void>((resolve) => (lastHopStarted = resolve));
+  const network = literalNetwork((_input, init) => {
+    signals.push(init.signal);
+    if (signals.length === 1) {
+      return Promise.resolve(new Response(null, { status: 302, headers: { location: "/next" } }));
+    }
+    // The last hop hangs until its signal aborts, like an origin that never answers.
+    return new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+      lastHopStarted();
+    });
+  });
+
+  const pending = fetchMirrorOrigin(new URL("https://1.1.1.1/start"), 60_000, network, controller.signal);
+  await started;
+  assertEquals(signals.length, 2);
+  assert(signals.every((signal) => signal?.aborted === false), "no hop is aborted while the client is connected");
+
+  controller.abort();
+  const err = await assertRejects(() => pending);
+  assertStrictEquals(err, controller.signal.reason);
+  assert(signals.every((signal) => signal?.aborted), "the client's abort reaches the signal of every hop");
+});
+
+Deno.test("fetchMirrorOrigin does not fetch once the request signal has aborted", async () => {
+  let fetches = 0;
+  const network = literalNetwork(() => {
+    fetches++;
+    return Promise.resolve(new Response("unexpected"));
+  });
+  const controller = new AbortController();
+  controller.abort();
+
+  const err = await assertRejects(() => fetchMirrorOrigin(new URL("https://1.1.1.1/blob"), 60_000, network, controller.signal));
+  assertStrictEquals(err, controller.signal.reason);
+  assertEquals(fetches, 0);
 });

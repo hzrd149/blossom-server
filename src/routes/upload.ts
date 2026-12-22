@@ -13,7 +13,8 @@
  *      stored blob is granted only on proof of possession.
  *   7. Pool worker available? → 503 if pool full (body never read)
  *   8. Generate tmpPath, dispatch stream to worker (zero-copy transfer), capped at the
- *      stored size for a dedup candidate or at maxSize otherwise
+ *      stored size for a dedup candidate or at maxSize otherwise, and cut with 408 when
+ *      no data arrives for upload.bodyIdleTimeout
  *   9. Await { hash, size } from worker
  *  10. Verify computed hash === X-SHA-256 header (if provided) — worker also checks,
  *      but we re-verify here before committing. Banned hash → 403
@@ -45,7 +46,7 @@ import type { Config } from "../config/schema.ts";
 import type { ServerRuntime } from "../runtime.ts";
 import { mimeToExt } from "../utils/mime.ts";
 import { type Nip94Tag, nip94Tags, optionalNip94Tags } from "../utils/nip94.ts";
-import { byteCapGuard } from "../utils/streams.ts";
+import { BODY_IDLE_TIMEOUT_ERROR, byteCapGuard, withBodyDeadline } from "../utils/streams.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
 import { getFileRule } from "../prune/rules.ts";
 import { extractDimensions } from "../optimize/dimensions.ts";
@@ -346,7 +347,15 @@ export function buildUploadRouter(
     // BYTE_LIMIT and we map it to 413 below. A dedup candidate is capped at the
     // stored size: more bytes than the blob has cannot share its hash, so that
     // case is a mismatch (409) rather than a size-limit rejection.
-    const cappedBody = body.pipeThrough(byteCapGuard(dedupExisting ? dedupExisting.size : config.upload.maxSize));
+    //
+    // A no-progress bound sits beside the cap: a client that stops sending must not
+    // hold its worker slot.
+    const { bodyIdleTimeout } = config.upload;
+    const stalledReason = `Request body stalled: no data received for ${bodyIdleTimeout}ms`;
+    const cappedBody = withBodyDeadline(body, {
+      idleMs: bodyIdleTimeout,
+      idleReason: stalledReason,
+    }).pipeThrough(byteCapGuard(dedupExisting ? dedupExisting.size : config.upload.maxSize));
 
     const jobPromise = pool.dispatch(
       cappedBody,
@@ -404,6 +413,7 @@ export function buildUploadRouter(
           `File too large. Maximum allowed size is ${config.upload.maxSize} bytes`,
         );
       }
+      if (msg.includes(BODY_IDLE_TIMEOUT_ERROR)) return errorResponse(ctx, 408, stalledReason);
       return errorResponse(ctx, 400, msg);
     }
 

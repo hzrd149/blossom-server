@@ -29,7 +29,7 @@ import { withBlobLocks } from "../storage/blob-lock.ts";
 import { type Nip94Tag, nip94Tags, optionalNip94Tags } from "../utils/nip94.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
-import { byteCapGuard } from "../utils/streams.ts";
+import { BODY_IDLE_TIMEOUT_ERROR, byteCapGuard, withBodyDeadline } from "../utils/streams.ts";
 import { mediaGate } from "../optimize/limits.ts";
 import type { Config } from "../config/schema.ts";
 import type { ServerRuntime } from "../runtime.ts";
@@ -466,8 +466,15 @@ export function buildMediaRouter(
       );
 
       // Stream-side size cap — the Content-Length gate above only validates
-      // the DECLARED size; a client can lie and stream more.
-      const cappedBody = body.pipeThrough(byteCapGuard(config.media.maxSize));
+      // the DECLARED size; a client can lie and stream more. A no-progress bound
+      // sits beside it (upload.bodyIdleTimeout governs both direct upload routes,
+      // as upload.workers does): a client that stops sending must not hold its slot.
+      const { bodyIdleTimeout } = config.upload;
+      const stalledReason = `Request body stalled: no data received for ${bodyIdleTimeout}ms`;
+      const cappedBody = withBodyDeadline(body, {
+        idleMs: bodyIdleTimeout,
+        idleReason: stalledReason,
+      }).pipeThrough(byteCapGuard(config.media.maxSize));
 
       const jobPromise = pool.dispatch(
         cappedBody,
@@ -514,6 +521,7 @@ export function buildMediaRouter(
             `File too large. Maximum allowed size is ${config.media.maxSize} bytes`,
           );
         }
+        if (msg.includes(BODY_IDLE_TIMEOUT_ERROR)) return errorResponse(ctx, 408, stalledReason);
         return errorResponse(ctx, 400, msg);
       }
 

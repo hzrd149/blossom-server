@@ -47,6 +47,103 @@ export function byteCapGuard(
 }
 
 /**
+ * Sentinels that prefix body-deadline errors. The worker reports only an
+ * error's text, so routes match these (like BYTE_LIMIT_ERROR).
+ */
+export const BODY_IDLE_TIMEOUT_ERROR = "BODY_IDLE_TIMEOUT";
+export const BODY_TOTAL_TIMEOUT_ERROR = "BODY_TOTAL_TIMEOUT";
+
+export interface BodyDeadline {
+  /** Cut the body when the source leaves a read unanswered for this long. 0 disables the bound. */
+  idleMs: number;
+  /** X-Reason for the idle bound, including the configured milliseconds. */
+  idleReason: string;
+  /** Cut the body this long after the first read, whatever its progress. Omit or 0 for no cap. */
+  totalMs?: number;
+  /** X-Reason for the total cap. */
+  totalReason?: string;
+}
+
+/**
+ * Bounds how long a body the server does not control (an origin, or a
+ * client's request body) may hold an upload worker slot.
+ *
+ * The idle timer runs only while a read from the source is outstanding, so
+ * it means exactly "asked for data and got none": every chunk restarts it,
+ * and a slow consumer never causes a cut. A bound that fires ERRORS the
+ * stream — a clean close would let the worker hash and commit a truncated
+ * body — and cancels the source, which closes the origin connection or the
+ * request body.
+ */
+export function withBodyDeadline(
+  source: ReadableStream<Uint8Array>,
+  deadline: BodyDeadline,
+): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  let controller: ReadableStreamDefaultController<Uint8Array>;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+
+  const stopTimers = () => {
+    clearTimeout(idleTimer);
+    clearTimeout(totalTimer);
+  };
+
+  const fail = (sentinel: string, reason: string) => {
+    if (settled) return;
+    settled = true;
+    stopTimers();
+    // A plain Error, not a DOMException: its message survives the worker isolate boundary.
+    const error = new Error(`${sentinel}: ${reason}`);
+    controller.error(error);
+    reader.cancel(error).catch(() => {});
+  };
+
+  return new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+      if (deadline.totalMs) {
+        totalTimer = setTimeout(() => fail(BODY_TOTAL_TIMEOUT_ERROR, deadline.totalReason!), deadline.totalMs);
+      }
+    },
+    async pull(c) {
+      if (settled) return;
+      if (deadline.idleMs > 0) {
+        idleTimer = setTimeout(() => fail(BODY_IDLE_TIMEOUT_ERROR, deadline.idleReason), deadline.idleMs);
+      }
+      let result: ReadableStreamReadResult<Uint8Array>;
+      try {
+        result = await reader.read();
+      } catch (err) {
+        // The source failed on its own (reset connection, aborted fetch): pass it through unchanged.
+        if (!settled) {
+          settled = true;
+          stopTimers();
+          c.error(err);
+        }
+        return;
+      }
+      // A bound fired while this read was outstanding: the stream is already errored.
+      if (settled) return;
+      clearTimeout(idleTimer);
+      if (result.done) {
+        settled = true;
+        stopTimers();
+        c.close();
+        return;
+      }
+      c.enqueue(result.value);
+    },
+    async cancel(reason) {
+      settled = true;
+      stopTimers();
+      await reader.cancel(reason);
+    },
+  });
+}
+
+/**
  * Reads `body` to completion and discards it.
  *
  * Cancelling a request body the client is still streaming resets the request

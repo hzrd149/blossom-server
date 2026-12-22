@@ -208,6 +208,13 @@ upload:
   # Enables closed/invite-only servers. Only meaningful with pubkey-scoped rules.
   requirePubkeyInRule: false
 
+  # Timeout (ms) without request-body data before an upload to /upload or /media
+  # is abandoned with 408 and its upload worker slot released. The timer resets
+  # on every chunk, so only a client that stops sending is cut.
+  # 0 = no timeout (not recommended: a stalled client then holds a worker slot
+  # for as long as it keeps its connection open).
+  bodyIdleTimeout: 60000
+
 # ---------------------------------------------------------------------------
 # Mirror  (BUD-04)
 # ---------------------------------------------------------------------------
@@ -221,12 +228,22 @@ mirror:
   requireAuth: true
 
   # Timeout (ms) to establish the connection and receive response headers from
-  # the origin server. Does NOT apply to body streaming — use bodyTimeout for that.
+  # the origin server. Does NOT apply to body streaming — use bodyIdleTimeout
+  # and bodyTimeout for that.
   # 0 = no timeout.
   connectTimeout: 30000
 
-  # Timeout (ms) for the full body transfer after headers have been received.
-  # 0 = no timeout (default — recommended for large blobs such as videos).
+  # Timeout (ms) without any body data from the origin server before the mirror
+  # is abandoned with 502. The timer resets on every chunk, so a slow but steady
+  # origin is never cut.
+  # 0 = no timeout (not recommended: a stalled origin then holds an upload worker
+  # slot indefinitely).
+  bodyIdleTimeout: 60000
+
+  # Timeout (ms) for the full body transfer after headers have been received,
+  # however much progress it makes.
+  # 0 = no total limit (default — recommended for large blobs such as videos);
+  # the idle bound above still applies.
   # Set a value only if you need a hard cap on total mirror duration.
   bodyTimeout: 0
 
