@@ -12,12 +12,14 @@
  *       IPv4-mapped/NAT64/6to4/ULA/link-local) + resolve-then-validate of
  *       A/AAAA records; redirects followed manually (≤ 3 hops, re-validated
  *       each hop) → 400 on disallowed target, 502 on redirect excess
- *   7.  Outbound fetch (manual redirects) bounded by connect timeout → 502 on error/timeout
+ *   7.  Outbound fetch (manual redirects) bounded by connect timeout, aborted when the
+ *       client disconnects → 502 on error/timeout
  *   8.  Non-2xx origin response → 502
  *   9.  Content-Length > maxSize → 413 (body never streamed to worker)
  *  10.  Content-Type allowlist check → 415
- *  11.  Dispatch response.body to upload worker (zero-copy stream transfer)
- *       → null (race) → 503
+ *  11.  Dispatch response.body to upload worker (zero-copy stream transfer), bounded by
+ *       bodyIdleTimeout (no data from the origin) and bodyTimeout (whole transfer)
+ *       → null (race) → 503, a cut body → 502
  *  12.  Await { hash, size } from worker
  *  13.  BUD-11 x-tag verification (post-hash, strict):
  *         - Auth present + 0 x tags → 403 (x tag is REQUIRED for PUT /mirror)
@@ -30,7 +32,9 @@
  *
  * Spam / overload protection layers:
  *   L1 — Pre-fetch pool check: no TCP connection opened when workers are full
- *   L2 — DNS/connect timeout: hung origins release worker slots
+ *   L2 — DNS/connect timeout: origins that hang before their headers release worker
+ *       slots, as does a client that disconnects; bodyIdleTimeout cuts an origin
+ *       that stops sending after its headers
  *   L3 — Content-Length gate: 413 before any body bytes flow to the worker
  *   L4 — No-queue pool policy: dispatch() → null → 503, zero accumulation
  */
@@ -47,7 +51,7 @@ import { debug } from "../middleware/debug.ts";
 import { errorResponse } from "../middleware/errors.ts";
 import type { IBlobStorage, WriteSession } from "../storage/interface.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
-import { byteCapGuard } from "../utils/streams.ts";
+import { BODY_IDLE_TIMEOUT_ERROR, BODY_TOTAL_TIMEOUT_ERROR, byteCapGuard, withBodyDeadline } from "../utils/streams.ts";
 import type { Config } from "../config/schema.ts";
 import type { ServerRuntime } from "../runtime.ts";
 import { mimeToExt } from "../utils/mime.ts";
@@ -346,7 +350,7 @@ export function buildMirrorRouter(
 
     debug(
       debugPrefix,
-      `fetching origin url=${mirrorUrl.toString()} connectTimeout=${config.mirror.connectTimeout}ms bodyTimeout=${config.mirror.bodyTimeout}ms`,
+      `fetching origin url=${mirrorUrl.toString()} connectTimeout=${config.mirror.connectTimeout}ms bodyIdleTimeout=${config.mirror.bodyIdleTimeout}ms bodyTimeout=${config.mirror.bodyTimeout}ms`,
     );
     const t0 = Date.now();
     let originResponse: Response;
@@ -453,34 +457,15 @@ export function buildMirrorRouter(
       throw err;
     }
 
-    // Apply bodyTimeout: if configured, wrap the stream with an AbortController
-    // that fires after bodyTimeout ms. This is separate from connectTimeout so
-    // that large blobs are not aborted mid-stream by the connection timeout.
-    let bodyAbortTimer: ReturnType<typeof setTimeout> | null = null;
-    let streamForWorker: ReadableStream<Uint8Array> = body;
-
-    if (config.mirror.bodyTimeout > 0) {
-      const bodyAbort = new AbortController();
-      bodyAbortTimer = setTimeout(() => {
-        // Use a plain Error rather than DOMException: DOMException loses its
-        // message when the rejection crosses a Worker isolate boundary, arriving
-        // as Error { name: "Error", message: "" }. A plain Error survives intact.
-        bodyAbort.abort(
-          new Error(
-            `Body transfer from origin exceeded ${config.mirror.bodyTimeout}ms`,
-          ),
-        );
-      }, config.mirror.bodyTimeout);
-
-      // Pipe through a PassThrough that respects the abort signal so the worker
-      // receives an errored stream if the timer fires.
-      const { readable, writable } = new TransformStream<
-        Uint8Array,
-        Uint8Array
-      >();
-      body.pipeTo(writable, { signal: bodyAbort.signal }).catch(() => {});
-      streamForWorker = readable;
-    }
+    // Bound the time the origin body may hold a worker slot. The idle bound cuts an origin that stops sending; bodyTimeout,
+    // when set, caps the whole transfer. connectTimeout stays separate so large blobs are not aborted by the connection timeout.
+    const { bodyIdleTimeout, bodyTimeout } = config.mirror;
+    const streamForWorker = withBodyDeadline(body, {
+      idleMs: bodyIdleTimeout,
+      idleReason: `Origin server did not send data within ${bodyIdleTimeout}ms`,
+      totalMs: bodyTimeout,
+      totalReason: `Body transfer from origin exceeded ${bodyTimeout}ms`,
+    });
 
     const pool = getPool();
 
@@ -504,7 +489,6 @@ export function buildMirrorRouter(
     );
     if (!jobPromise) {
       // Race: another request claimed the last worker between step 6 and now.
-      if (bodyAbortTimer) clearTimeout(bodyAbortTimer);
       await cappedStream.cancel().catch(() => {});
       await storage.abortWrite(session).catch(() => {});
       debug(
@@ -523,23 +507,24 @@ export function buildMirrorRouter(
     debug(debugPrefix, "awaiting worker result");
     try {
       ({ hash, size } = await jobPromise);
-      if (bodyAbortTimer) clearTimeout(bodyAbortTimer);
       debug(
         debugPrefix,
         `worker complete — hash=${hash.slice(0, 8)} size=${size}`,
       );
     } catch (err) {
       // Worker already deleted session.tmpPath on failure.
-      if (bodyAbortTimer) clearTimeout(bodyAbortTimer);
       await storage.abortWrite(session).catch(() => {});
-      // DOMException (e.g. TimeoutError from AbortSignal) has a non-empty
-      // .name but may have an empty .message — use name as fallback.
-      const errName = err instanceof Error ? err.name : "";
-      const errMsg = err instanceof Error ? err.message || err.name : String(err);
-      const isBodyTimeout = errName === "TimeoutError" &&
-        config.mirror.bodyTimeout > 0;
-      const msg = isBodyTimeout ? `Body transfer from origin exceeded ${config.mirror.bodyTimeout}ms` : errMsg || "Mirror failed";
-      debug(debugPrefix, `worker error — ${msg}`);
+      const errText = err instanceof Error ? err.message : String(err);
+      if (errText.includes(BODY_IDLE_TIMEOUT_ERROR) || errText.includes(BODY_TOTAL_TIMEOUT_ERROR)) {
+        const reason = errText.includes(BODY_IDLE_TIMEOUT_ERROR)
+          ? `Origin server did not send data within ${config.mirror.bodyIdleTimeout}ms`
+          : `Body transfer from origin exceeded ${config.mirror.bodyTimeout}ms`;
+        debug(debugPrefix, `worker error — ${reason}`);
+        return errorResponse(ctx, 502, reason);
+      }
+      if (ctx.req.raw.signal.aborted) debug(debugPrefix, "worker error — the client disconnected during the transfer");
+      const errMsg = errText || "Mirror failed";
+      debug(debugPrefix, `worker error — ${errMsg}`);
       if (err instanceof WorkerJobError && err.errorType === "BYTE_LIMIT") {
         return errorResponse(
           ctx,
@@ -547,7 +532,7 @@ export function buildMirrorRouter(
           `Remote blob too large. Maximum allowed size is ${config.upload.maxSize} bytes`,
         );
       }
-      return errorResponse(ctx, 502, msg);
+      return errorResponse(ctx, 502, errMsg);
     }
 
     if (auth) {
