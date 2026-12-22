@@ -43,8 +43,11 @@ const testOpts = { sanitizeOps: false, sanitizeResources: false } as const;
 
 const realFetch = globalThis.fetch;
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 const sk = generateSecretKey();
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Long after the slowest expected outcome (~3s): a request that is never answered must fail, not hang the test. */
+const WATCHDOG_MS = 15_000;
 
 async function sha256Hex(data: Uint8Array): Promise<string> {
   const digest = await stdCrypto.subtle.digest("SHA-256", data as Uint8Array<ArrayBuffer>);
@@ -69,12 +72,33 @@ async function waitFor(pred: () => boolean | Promise<boolean>, ms: number): Prom
   return pred();
 }
 
-/** Writes a request head (and optional leading body bytes) over a fresh connection. */
-async function openRawRequest(port: number, head: string, firstBodyBytes = 0): Promise<Deno.TcpConn> {
+/** The head of an HTTP/1.1 PUT to the app, for a client that sends its body itself. */
+function rawPutHead(path: string, headers: Record<string, string>, contentLength: number): string {
+  const lines = [`PUT ${path} HTTP/1.1`, "Host: 127.0.0.1", ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`)];
+  return `${lines.join("\r\n")}\r\nContent-Length: ${contentLength}\r\n\r\n`;
+}
+
+/** Opens a connection to the app, sends `head` and then the first byte of the body, and holds it open. */
+async function openStalledUpload(port: number, head: string): Promise<Deno.TcpConn> {
   const conn = await Deno.connect({ hostname: "127.0.0.1", port });
   await conn.write(encoder.encode(head));
-  for (let i = 0; i < firstBodyBytes; i++) await conn.write(new Uint8Array(1));
+  await conn.write(new Uint8Array(1));
   return conn;
+}
+
+/** Reads until the response head is complete. Resolves to "" when the peer closes first or nothing arrives within WATCHDOG_MS. */
+function readHead(conn: Deno.Conn): Promise<string> {
+  const read = (async () => {
+    const buf = new Uint8Array(4096);
+    let head = "";
+    for (;;) {
+      const n = await conn.read(buf);
+      if (n === null) return head;
+      head += decoder.decode(buf.subarray(0, n));
+      if (head.includes("\r\n\r\n")) return head;
+    }
+  })();
+  return Promise.race([read, sleep(WATCHDOG_MS).then(() => "")]);
 }
 
 function closeQuietly(conn: Deno.Conn): void {
@@ -263,8 +287,6 @@ async function free(ms = 3000): Promise<void> {
   assert(await waitFor(idle, ms), `pool.available=${pool.available}, staged=${JSON.stringify(await tmpFiles())}`);
 }
 
-const WATCHDOG_MS = 15_000; // long after the slowest expected outcome (~3s); a regression that never answers must fail, not hang
-
 /**
  * PUT /mirror for the given origin path. A watchdog aborts the request after
  * WATCHDOG_MS, so a mirror that is never answered fails with that reason
@@ -283,11 +305,11 @@ function mirror(base: string, originPath: string, auth?: string, signal?: AbortS
 }
 
 /** PUT /upload with the x tag an auth-required server needs. */
-function upload(base: string, bytes: Uint8Array<ArrayBuffer>, tTag = "upload"): Promise<Response> {
+function upload(base: string, bytes: Uint8Array<ArrayBuffer>): Promise<Response> {
   return sha256Hex(bytes).then((hash) =>
     realFetch(`${base}/upload`, {
       method: "PUT",
-      headers: { "Content-Type": "application/octet-stream", Authorization: authHeader(tTag, hash) },
+      headers: { "Content-Type": "application/octet-stream", Authorization: authHeader("upload", hash) },
       body: bytes,
     })
   );
@@ -377,11 +399,9 @@ Deno.test({
       {
         const cancelsBefore = originCancels;
         const body = JSON.stringify({ url: "https://1.1.1.1/drip" });
-        const conn = await openRawRequest(
-          port,
-          `PUT /mirror HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: ${
-            authHeader("upload")
-          }\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+        const conn = await Deno.connect({ hostname: "127.0.0.1", port });
+        await conn.write(
+          encoder.encode(rawPutHead("/mirror", { Authorization: authHeader("upload"), "Content-Type": "application/json" }, body.length) + body),
         );
         try {
           assert(await waitFor(pinned, 3000), "the slot is pinned while the client is connected");
@@ -508,6 +528,117 @@ Deno.test({
       assertEquals(await outcome, "rejected");
       assertEquals(minAvailable, 1, "no slot was taken at any point");
       assertEquals(staged, false, "no temp file was staged");
+      await free();
+    } finally {
+      await stopApp();
+    }
+  },
+});
+
+// ---------------------------------------------------------------------------
+// PUT /upload and PUT /media: the same bound on a request body the client controls
+// ---------------------------------------------------------------------------
+
+/** Sends the head and the first body byte of a PUT and returns the open connection once the slot is pinned. */
+async function stalledUpload(port: number, path: string, headers: Record<string, string>): Promise<Deno.TcpConn> {
+  const conn = await openStalledUpload(port, rawPutHead(path, headers, 1_000_000));
+  assert(await waitFor(pinned, 3000), "the slot is pinned while the client holds its connection open");
+  return conn;
+}
+
+function assertStalled408(head: string, idleMs: number): void {
+  assert(head !== "", "no response within the watchdog window");
+  assert(/^HTTP\/1\.1 408\b/.test(head), `expected a 408 status line, got: ${head.split("\r\n")[0]}`);
+  assert(
+    new RegExp(`^x-reason: Request body stalled: no data received for ${idleMs}ms$`, "im").test(head),
+    `expected the X-Reason header in:\n${head}`,
+  );
+}
+
+Deno.test({
+  name: "PUT /upload: a stalled request body is cut with 408 and releases the slot",
+  ...testOpts,
+  async fn() {
+    const base = await startApp({ upload: { requireAuth: false, bodyIdleTimeout: 400 } });
+    const port = Number(new URL(base).port);
+    try {
+      const conn = await stalledUpload(port, "/upload", { "Content-Type": "application/octet-stream" });
+      try {
+        const started = Date.now();
+        const head = await readHead(conn);
+        assertStalled408(head, 400);
+        assert(Date.now() - started < 3000, `cut shortly after the idle bound (${Date.now() - started}ms)`);
+      } finally {
+        closeQuietly(conn);
+      }
+      await free();
+
+      const bytes = encoder.encode("uploads work again after a stalled one"); // not stored yet: 201, not a dedup 200
+      assertEquals((await upload(base, bytes)).status, 201);
+    } finally {
+      await stopApp();
+    }
+  },
+});
+
+Deno.test({
+  name: "PUT /upload: a slow but continuously sending client completes although the upload outlasts upload.bodyIdleTimeout",
+  ...testOpts,
+  async fn() {
+    const base = await startApp({ upload: { bodyIdleTimeout: 800 } }); // auth stays required: the x tag is checked after the hash
+    const port = Number(new URL(base).port);
+    const bytes = new Uint8Array(10);
+    try {
+      const conn = await Deno.connect({ hostname: "127.0.0.1", port });
+      try {
+        await conn.write(encoder.encode(rawPutHead("/upload", {
+          Authorization: authHeader("upload", await sha256Hex(bytes)),
+          "Content-Type": "application/octet-stream",
+        }, bytes.length)));
+        const started = Date.now();
+        const sending = (async () => {
+          for (let i = 0; i < bytes.length; i++) {
+            await sleep(100);
+            try {
+              await conn.write(bytes.slice(i, i + 1));
+            } catch {
+              return; // the server answered early; the assertion below reports it
+            }
+          }
+        })();
+
+        const head = await readHead(conn);
+        await sending;
+        assert(head !== "", "no response within the watchdog window");
+        assert(/^HTTP\/1\.1 201\b/.test(head), `expected a 201 status line, got: ${head.split("\r\n")[0]}`);
+        assert(Date.now() - started > 800, `the upload outlasted the idle window (${Date.now() - started}ms)`);
+      } finally {
+        closeQuietly(conn);
+      }
+      await free();
+    } finally {
+      await stopApp();
+    }
+  },
+});
+
+Deno.test({
+  name: "PUT /media: a stalled request body is cut with 408",
+  ...testOpts,
+  async fn() {
+    const base = await startApp({
+      upload: { bodyIdleTimeout: 400 }, // one bound for both direct upload routes
+      media: { enabled: true, requireAuth: false, requirePubkeyInRule: false },
+    });
+    const port = Number(new URL(base).port);
+    try {
+      const conn = await stalledUpload(port, "/media", { "Content-Type": "image/png" });
+      try {
+        const head = await readHead(conn);
+        assertStalled408(head, 400);
+      } finally {
+        closeQuietly(conn);
+      }
       await free();
     } finally {
       await stopApp();

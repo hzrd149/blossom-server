@@ -152,6 +152,15 @@ const UploadSchema = z.object({
     .describe(
       "When true, uploads are rejected unless the uploader's pubkey appears in at least one storage rule's pubkeys list. Enables closed/invite-only servers.",
     ),
+  bodyIdleTimeout: z
+    .number()
+    .int()
+    .min(0)
+    .max(2_147_483_647, "Must be at most 2147483647 ms (~24.8 days), the largest delay setTimeout supports")
+    .default(60_000)
+    .describe(
+      "Timeout in milliseconds without request-body data before an upload to PUT /upload or PUT /media is abandoned with 408 and its worker slot released. The timer resets on every chunk, so only a client that stops sending is cut. 0 = no timeout (not recommended). Default: 60 000 ms.",
+    ),
 });
 
 const ImageOptimizeSchema = z.object({

@@ -269,3 +269,12 @@ Deno.test("ConfigSchema: mirror body timeouts reject values setTimeout cannot de
     assertEquals(ConfigSchema.safeParse({ mirror: { [key]: 2_147_483_647 } }).success, true, `${key} accepts the limit`);
   }
 });
+
+Deno.test("ConfigSchema: upload body idle timeout defaults and bounds", () => {
+  assertEquals(ConfigSchema.parse({}).upload.bodyIdleTimeout, 60_000);
+  assertEquals(ConfigSchema.parse({ upload: { bodyIdleTimeout: 0 } }).upload.bodyIdleTimeout, 0, "0 disables the bound");
+
+  const tooLarge = ConfigSchema.safeParse({ upload: { bodyIdleTimeout: 2_147_483_648 } });
+  assertEquals(tooLarge.success, false);
+  assertEquals(tooLarge.error?.issues[0].message.includes("2147483647"), true);
+});
