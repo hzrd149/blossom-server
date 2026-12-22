@@ -107,7 +107,7 @@ export class ModerationService {
 
     const result: BanPubkeyResult = { pubkey, removedOwnership: 0, deleted: [], banned: [] };
     if (content !== "keep") {
-      const hashes = await this.database.listUserContentHashes(pubkey, scope);
+      const { affected: hashes } = await this.database.listUserContent(pubkey, scope);
       if (content === "ban") {
         await this.database.upsertBannedBlobs(hashes.map((sha256) => ({ sha256, category: reason ?? "other", note: input.note?.trim() || null })));
         result.banned = hashes;
