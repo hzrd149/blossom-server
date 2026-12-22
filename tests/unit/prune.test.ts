@@ -147,6 +147,45 @@ Deno.test("upload-based retention is not extended by repeat uploads from another
   });
 });
 
+Deno.test("access-based retention is not shortened by a dedup grant from another owner", async () => {
+  await withDb(async (db) => {
+    await seed(db, 1, 30 * DAY);
+    const now = Math.floor(Date.now() / 1000);
+    await db.execute({ sql: "UPDATE accessed SET timestamp = ?", args: [now] });
+    const original = (await getBlob(db, sha(0)))!;
+    await insertBlob(db, original, "a".repeat(64));
+    assertEquals(await getBlobsForPrune(db, now - 7 * DAY, 1000, "accessed"), []);
+    assertEquals(await pruneStorage(db, recordingStorage(), [{ type: "*", expiration: "1 week" }], false), { deleted: 0, errors: 0 });
+    assertEquals(await blobHashes(db), [sha(0)]);
+  });
+});
+
+Deno.test("a full re-upload still refreshes the accessed basis", async () => {
+  await withDb(async (db) => {
+    await seed(db, 1, 30 * DAY);
+    const now = Math.floor(Date.now() / 1000);
+    const original = (await getBlob(db, sha(0)))!;
+    await insertBlob(db, { ...original, uploaded: now }, "a".repeat(64));
+    assertEquals(await getBlobsForPrune(db, now - 7 * DAY, 1000, "accessed"), []);
+    assertEquals((await getBlob(db, sha(0)))!.uploaded, original.uploaded);
+  });
+});
+
+Deno.test("insertBlob never grants ownership of a linked thumbnail", async () => {
+  await withDb(async (db) => {
+    await seed(db, 2, HOUR);
+    await insertMediaThumbnail(db, sha(0), sha(1));
+    await insertBlob(db, (await getBlob(db, sha(1)))!, "a".repeat(64));
+    await insertBlob(db, (await getBlob(db, sha(0)))!, "a".repeat(64));
+
+    // The thumbnail keeps its only owner; the unlinked parent gains the new one.
+    const thumbnailOwners = await db.execute({ sql: "SELECT pubkey FROM owners WHERE blob = ?", args: [sha(1)] });
+    assertEquals(thumbnailOwners.rows.map((row) => row[0]), ["f".repeat(64)]);
+    const parentOwners = await db.execute({ sql: "SELECT pubkey FROM owners WHERE blob = ? ORDER BY pubkey", args: [sha(0)] });
+    assertEquals(parentOwners.rows.map((row) => row[0]), ["a".repeat(64), "f".repeat(64)]);
+  });
+});
+
 for (const basis of ["accessed", "uploaded"] as const) {
   Deno.test(`mixed-basis rules preserve first-match ${basis} policy and advance bounded cursors`, async () => {
     await withDb(async (db) => {

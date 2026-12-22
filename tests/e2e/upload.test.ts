@@ -16,7 +16,10 @@ import { crypto as stdCrypto } from "@std/crypto";
 import { join } from "@std/path";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import type { NostrEvent } from "nostr-tools";
+import type { Client } from "@libsql/client";
+import { countOwners, deleteBlob, getBlob, getBlobsForPrune, insertBlobRecord, insertMediaThumbnail, isOwner } from "../../src/db/blobs.ts";
 import { initDb } from "../../src/db/client.ts";
+import { createServerRuntime, stopServerRuntime } from "../../src/runtime.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
 import type { WriteSession } from "../../src/storage/interface.ts";
 import { initPool } from "../../src/workers/pool.ts";
@@ -31,6 +34,9 @@ import type { BlossomVariables } from "../../src/middleware/auth.ts";
 
 const sk = generateSecretKey();
 const pk = getPublicKey(sk);
+/** A second key, for co-ownership and dedup tests. */
+const sk2 = generateSecretKey();
+const pk2 = getPublicKey(sk2);
 
 /** Compute SHA-256 of bytes and return lowercase hex. */
 async function sha256Hex(data: Uint8Array): Promise<string> {
@@ -48,6 +54,7 @@ function makeUploadAuth(
     expiration?: number;
     tTag?: string;
   } = {},
+  secretKey: Uint8Array = sk,
 ): NostrEvent {
   const now = Math.floor(Date.now() / 1000);
   const tags: string[][] = [
@@ -62,7 +69,7 @@ function makeUploadAuth(
       tags,
       content: "Upload blob",
     },
-    sk,
+    secretKey,
   );
 }
 
@@ -90,6 +97,8 @@ function findNip94Tag(
 
 let appNoAuth: Hono<{ Variables: BlossomVariables }>;
 let appWithAuth: Hono<{ Variables: BlossomVariables }>;
+let db: Client;
+let storage: LocalStorage;
 let tmpDir: string;
 let storageDir: string;
 let cleanup: () => Promise<void>;
@@ -105,8 +114,8 @@ Deno.test({
     storageDir = join(tmpDir, "blobs");
     const dbConfig = { path: dbPath };
 
-    const db = await initDb(dbConfig);
-    const storage = new LocalStorage(storageDir);
+    db = await initDb(dbConfig);
+    storage = new LocalStorage(storageDir);
     await storage.setup();
 
     // Initialize the pool singleton once — shared across all tests in this file
@@ -179,6 +188,51 @@ function assertBlobUrl(
 
 // Test options used for every test — suppress leak detection for the worker pool
 const testOpts = { sanitizeOps: false, sanitizeResources: false } as const;
+
+/** A request body that enqueues `bytes` up front and records whether it was cancelled or pulled. */
+function trackedBody(bytes: Uint8Array): { body: ReadableStream<Uint8Array>; counts: { cancel: number; pull: number } } {
+  const counts = { cancel: 0, pull: 0 };
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes);
+    },
+    pull() {
+      counts.pull++;
+      throw new Error("rejected upload body must not be pulled");
+    },
+    cancel() {
+      counts.cancel++;
+    },
+  });
+  return { body, counts };
+}
+
+/** Authenticated PUT /upload declaring `hash`, signed by `secretKey` and scoped to it unless `auth` is given. */
+function dedupPut(
+  hash: string,
+  opts: { body?: BodyInit | null; contentLength?: number; contentType?: string; secretKey?: Uint8Array; auth?: NostrEvent } = {},
+): Promise<Response> {
+  return fetchWithAuth("/upload", {
+    method: "PUT",
+    headers: {
+      ...(opts.contentLength === undefined ? {} : { "Content-Length": String(opts.contentLength) }),
+      "Content-Type": opts.contentType ?? "application/octet-stream",
+      "X-SHA-256": hash,
+      Authorization: encodeAuth(opts.auth ?? makeUploadAuth({ hash }, opts.secretKey ?? sk)),
+    },
+    body: opts.body ?? undefined,
+  });
+}
+
+/** Names in the shared staging directory (`.tmp`), sorted. */
+async function stagingEntries(): Promise<string[]> {
+  return (await Array.fromAsync(Deno.readDir(join(storageDir, ".tmp")))).map((entry) => entry.name).sort();
+}
+
+/** Stored file names for `hash` in the shared storage directory, sorted. */
+async function storedFiles(hash: string): Promise<string[]> {
+  return (await Array.fromAsync(Deno.readDir(storageDir))).map((entry) => entry.name).filter((name) => name.startsWith(hash)).sort();
+}
 
 // ---------------------------------------------------------------------------
 // PUT /upload — basic validation
@@ -923,50 +977,421 @@ Deno.test({
 });
 
 Deno.test({
-  name: "PUT /upload: dedup hit returns 413 when streamed bytes exceed maxSize",
+  name: "PUT /upload: dedup hit with a Content-Length that differs from the stored size returns 409 and cancels the body unread",
   async fn() {
-    const smallDb = await initDb({ path: join(tmpDir, "dedup-maxsize.db") });
-    const smallStorage = new LocalStorage(join(tmpDir, "blobs-dedup-maxsize"));
-    await smallStorage.setup();
-    const smallConfig = ConfigSchema.parse({
-      publicDomain: "localhost",
-      storage: { rules: [{ type: "*", expiration: "1 month" }] },
-      upload: { requireAuth: false, enabled: true, maxSize: 32 },
+    const bytes = new TextEncoder().encode("dedup seed");
+    const hash = await sha256Hex(bytes);
+    const seed = await dedupPut(hash, { body: bytes, contentLength: bytes.byteLength });
+    assertEquals(seed.status, 201);
+    await seed.body?.cancel();
+
+    // A body of another length cannot have the stored hash: refused before any byte is read.
+    const tracked = trackedBody(bytes);
+    const res = await dedupPut(hash, { body: tracked.body, contentLength: 32, secretKey: sk2 });
+    assertEquals(res.status, 409);
+    assertMatch(res.headers.get("X-Reason") ?? "", /Hash mismatch/);
+    assertEquals(tracked.counts, { cancel: 1, pull: 0 });
+    assertEquals(await isOwner(db, hash, pk2), false);
+    await res.body?.cancel();
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: dedup hit with mismatched bytes returns 409 and grants no ownership",
+  async fn() {
+    const bytes = new TextEncoder().encode("dedup mismatch");
+    const hash = await sha256Hex(bytes);
+    const seed = await dedupPut(hash, { body: bytes, contentLength: bytes.byteLength });
+    assertEquals(seed.status, 201);
+    await seed.body?.cancel();
+
+    // Same length, other bytes: only the hash the worker computes can tell.
+    const other = new TextEncoder().encode("dedup_mismatch");
+    const res = await dedupPut(hash, { body: other, contentLength: other.byteLength, secretKey: sk2 });
+    assertEquals(res.status, 409);
+    assertMatch(res.headers.get("X-Reason") ?? "", /Hash mismatch/);
+    assertEquals(await isOwner(db, hash, pk2), false);
+    assertEquals(await stagingEntries(), []);
+    await res.body?.cancel();
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: dedup hit with a stream longer than the stored size returns 409",
+  async fn() {
+    const bytes = new TextEncoder().encode("0123456789");
+    const hash = await sha256Hex(bytes);
+    const seed = await dedupPut(hash, { body: bytes, contentLength: bytes.byteLength });
+    assertEquals(seed.status, 201);
+    await seed.body?.cancel();
+
+    // The declared length matches the stored size; the stream delivers five bytes more.
+    const streamBytes = new Uint8Array(bytes.byteLength + 5).fill(0x41);
+    let offset = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (offset >= streamBytes.byteLength) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(streamBytes.slice(offset, offset + 5));
+        offset += 5;
+      },
     });
-    const smallApp = await buildApp(smallDb, smallStorage, smallConfig);
-    const seedBody = new TextEncoder().encode("dedup seed");
-    const hash = await sha256Hex(seedBody);
+    const res = await dedupPut(hash, { body: stream, contentLength: bytes.byteLength, secretKey: sk2 });
+    assertEquals(res.status, 409);
+    assertMatch(res.headers.get("X-Reason") ?? "", /Hash mismatch/);
+    assertEquals(await isOwner(db, hash, pk2), false);
+    await res.body?.cancel();
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: dedup hit with matching bytes grants ownership and returns the stored descriptor",
+  async fn() {
+    const bytes = new TextEncoder().encode("dedup co-owned bytes");
+    const hash = await sha256Hex(bytes);
+    const seed = await dedupPut(hash, { body: bytes, contentLength: bytes.byteLength });
+    assertEquals(seed.status, 201);
+    const first = await seed.json();
+
+    const res = await dedupPut(hash, { body: bytes.slice(), contentLength: bytes.byteLength, secretKey: sk2 });
+    assertEquals(res.status, 200);
+    const second = await res.json();
+    assertEquals(second.sha256, first.sha256);
+    assertEquals(second.uploaded, first.uploaded);
+    assertEquals(second.url, first.url);
+    assertEquals(await isOwner(db, hash, pk2), true);
+    assertEquals(await countOwners(db, hash), 2);
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: dedup hit with a missing or mismatched x tag returns 403 before the body is read",
+  async fn() {
+    const bytes = new TextEncoder().encode("dedup scope check");
+    const hash = await sha256Hex(bytes);
+    const seed = await dedupPut(hash, { body: bytes, contentLength: bytes.byteLength });
+    assertEquals(seed.status, 201);
+    await seed.body?.cancel();
+
+    for (const auth of [makeUploadAuth({}, sk2), makeUploadAuth({ hash: "b".repeat(64) }, sk2)]) {
+      const tracked = trackedBody(bytes);
+      const res = await dedupPut(hash, { body: tracked.body, contentLength: bytes.byteLength, auth });
+      assertEquals(res.status, 403);
+      assertEquals(tracked.counts, { cancel: 1, pull: 0 });
+      await res.body?.cancel();
+    }
+    assertEquals(await isOwner(db, hash, pk2), false);
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: a zero-byte blob can be re-uploaded and co-owned",
+  async fn() {
+    const hash = await sha256Hex(new Uint8Array(0));
+    const seed = await dedupPut(hash, { body: new Uint8Array(0), contentLength: 0 });
+    assertEquals(seed.status, 201);
+    await seed.body?.cancel();
+
+    // An empty body is the whole blob; so is no body at all with Content-Length 0.
+    for (const body of [new Uint8Array(0), null]) {
+      const res = await dedupPut(hash, { body, contentLength: 0, secretKey: sk2 });
+      assertEquals(res.status, 200);
+      const descriptor = await res.json();
+      assertEquals(descriptor.sha256, hash);
+      assertEquals(descriptor.size, 0);
+      assertEquals(await isOwner(db, hash, pk2), true);
+    }
+    assertEquals(await countOwners(db, hash), 2);
+    assertEquals(await stagingEntries(), []);
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: a non-owner's verified re-upload does not make a live blob prunable",
+  async fn() {
+    const pruneDb = await initDb({ path: join(tmpDir, "dedup-prune.db") });
+    const pruneStorage = new LocalStorage(join(tmpDir, "blobs-dedup-prune"));
+    await pruneStorage.setup();
+    const pruneConfig = ConfigSchema.parse({
+      publicDomain: "localhost",
+      storage: { rules: [{ type: "*", expiration: "1 week", basis: "accessed" }] },
+      upload: { requireAuth: true, enabled: true },
+    });
+    const runtime = await createServerRuntime(pruneDb, pruneStorage, pruneConfig);
+    const pruneApp = await buildApp(pruneDb, pruneStorage, pruneConfig, { runtime });
+    const bytes = new TextEncoder().encode("a dedup must not make this blob prunable");
+    const hash = await sha256Hex(bytes);
+    const put = (secretKey: Uint8Array) =>
+      pruneApp.fetch(
+        new Request("http://localhost/upload", {
+          method: "PUT",
+          headers: {
+            "Content-Length": String(bytes.byteLength),
+            "Content-Type": "text/plain",
+            "X-SHA-256": hash,
+            Authorization: encodeAuth(makeUploadAuth({ hash }, secretKey)),
+          },
+          body: bytes.slice(),
+        }),
+      );
 
     try {
-      const seed = await smallApp.fetch(
-        new Request("http://localhost/upload", {
-          method: "PUT",
-          headers: {
-            "Content-Length": String(seedBody.byteLength),
-            "Content-Type": "application/octet-stream",
-            "X-SHA-256": hash,
-          },
-          body: seedBody,
-        }),
-      );
-      assertEquals(seed.status, 201);
-      await seed.body?.cancel();
+      const first = await put(sk);
+      assertEquals(first.status, 201);
+      await first.body?.cancel();
 
-      const oversized = await smallApp.fetch(
+      // Uploaded and last accessed 30 days ago, so the one-week rule would take the blob.
+      const old = Math.floor(Date.now() / 1000) - 30 * 24 * 60 * 60;
+      await pruneDb.execute({ sql: "UPDATE blobs SET uploaded = ? WHERE sha256 = ?", args: [old, hash] });
+      await pruneDb.execute({ sql: "UPDATE accessed SET timestamp = ? WHERE blob = ?", args: [old, hash] });
+
+      const second = await put(sk2);
+      assertEquals(second.status, 200);
+      await second.body?.cancel();
+      assertEquals(await isOwner(pruneDb, hash, pk2), true);
+
+      const now = Math.floor(Date.now() / 1000);
+      assertEquals(await getBlobsForPrune(pruneDb, now - 7 * 24 * 60 * 60, 1000, "accessed"), []);
+      assertEquals((await runtime.prune.trigger())!.deleted, 0);
+      assertEquals((await getBlob(pruneDb, hash))!.sha256, hash);
+      assertEquals(await pruneStorage.has(hash, "txt"), true);
+    } finally {
+      await stopServerRuntime(runtime);
+      pruneDb.close();
+    }
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: a dedup candidate removed during the transfer is stored as a new upload",
+  async fn() {
+    const bytes = new TextEncoder().encode("vanishing dedup candidate");
+    const hash = await sha256Hex(bytes);
+    const seed = await dedupPut(hash, { body: bytes, contentLength: bytes.byteLength });
+    assertEquals(seed.status, 201);
+    await seed.body?.cancel();
+
+    // The row and its file disappear from under the transfer once the first chunk is on its way.
+    const half = Math.floor(bytes.byteLength / 2);
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        pulls++;
+        if (pulls === 1) {
+          controller.enqueue(bytes.slice(0, half));
+          return;
+        }
+        assertEquals(await deleteBlob(db, hash), true);
+        assertEquals(await storage.remove(hash, ""), true);
+        controller.enqueue(bytes.slice(half));
+        controller.close();
+      },
+    });
+
+    const res = await dedupPut(hash, { body: stream, contentLength: bytes.byteLength, secretKey: sk2 });
+    assertEquals(res.status, 201);
+    const descriptor = await res.json();
+    assertEquals(descriptor.sha256, hash);
+    assertEquals(pulls, 2);
+
+    // Nothing of the removed record survives: the caller is the sole owner and the file is back.
+    assertEquals(await countOwners(db, hash), 1);
+    assertEquals(await isOwner(db, hash, pk2), true);
+    assertEquals(await isOwner(db, hash, pk), false);
+    assertEquals(await storedFiles(hash), [hash]);
+    assertEquals(await stagingEntries(), []);
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: re-uploading a linked thumbnail's exact bytes does not grant ownership",
+  async fn() {
+    const bytes = new TextEncoder().encode("linked thumbnail bytes");
+    const hash = await sha256Hex(bytes);
+    const parent = await sha256Hex(new TextEncoder().encode("linked thumbnail parent"));
+
+    // A generated thumbnail is stored without owners and linked to its parent.
+    const session = await storage.beginWrite(bytes.byteLength);
+    const writer = session.writable.getWriter();
+    await writer.write(bytes);
+    await writer.close();
+    await storage.commitWrite(session, hash, "webp");
+    await insertBlobRecord(db, { sha256: parent, size: 1, type: "image/png", uploaded: 1_700_000_000, nip94: null });
+    await insertBlobRecord(db, { sha256: hash, size: bytes.byteLength, type: "image/webp", uploaded: 1_700_000_000, nip94: null });
+    await insertMediaThumbnail(db, parent, hash);
+
+    // Thumbnail bytes are public, so possessing them says nothing about having uploaded the blob.
+    const res = await dedupPut(hash, { body: bytes, contentLength: bytes.byteLength });
+    assertEquals(res.status, 200);
+    await res.body?.cancel();
+    assertEquals(await countOwners(db, hash), 0);
+  },
+  ...testOpts,
+});
+
+// ---------------------------------------------------------------------------
+// PUT /upload — stored duplicates: one stored file per hash
+// ---------------------------------------------------------------------------
+
+Deno.test({
+  name: "PUT /upload: re-upload with another Content-Type and no X-SHA-256 returns 200 with the stored descriptor and writes no second file",
+  async fn() {
+    const bytes = new TextEncoder().encode("stored once per hash");
+    const hash = await sha256Hex(bytes);
+    const put = (contentType: string) =>
+      fetchWithAuth("/upload", {
+        method: "PUT",
+        headers: {
+          "Content-Length": String(bytes.byteLength),
+          "Content-Type": contentType,
+          Authorization: encodeAuth(makeUploadAuth({ hash })),
+        },
+        body: bytes.slice(),
+      });
+
+    const first = await put("text/plain");
+    assertEquals(first.status, 201);
+    const firstDescriptor = await first.json();
+    const stagingBefore = await stagingEntries();
+
+    const before = Math.floor(Date.now() / 1000);
+    const second = await put("application/json");
+    assertEquals(second.status, 200);
+    const secondDescriptor = await second.json();
+
+    // The stored type and URL win; nothing of the second request is echoed back.
+    assertEquals(secondDescriptor, firstDescriptor);
+    assertBlobUrl(secondDescriptor.url, { protocol: "http:", host: "localhost", hash, ext: "txt" });
+    assertEquals(secondDescriptor.type, "text/plain");
+    assertEquals(secondDescriptor.size, bytes.byteLength);
+    assertEquals(await storedFiles(hash), [`${hash}.txt`]);
+    assertEquals(await stagingEntries(), stagingBefore);
+
+    // A repeat upload that sends the bytes counts as an access.
+    const accessed = await db.execute({ sql: "SELECT timestamp FROM accessed WHERE blob = ?", args: [hash] });
+    assertEquals(Number(accessed.rows[0][0]) >= before, true);
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: a verified re-upload grants ownership",
+  async fn() {
+    const bytes = new TextEncoder().encode("verified re-upload ownership");
+    const hash = await sha256Hex(bytes);
+    const put = (secretKey: Uint8Array) =>
+      fetchWithAuth("/upload", {
+        method: "PUT",
+        headers: {
+          "Content-Length": String(bytes.byteLength),
+          "Content-Type": "application/octet-stream",
+          Authorization: encodeAuth(makeUploadAuth({ hash }, secretKey)),
+        },
+        body: bytes.slice(),
+      });
+
+    const first = await put(sk);
+    assertEquals(first.status, 201);
+    await first.body?.cancel();
+    assertEquals(await isOwner(db, hash, pk2), false);
+
+    const second = await put(sk2);
+    assertEquals(second.status, 200);
+    await second.body?.cancel();
+    assertEquals(await isOwner(db, hash, pk2), true);
+    assertEquals(await countOwners(db, hash), 2);
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: concurrent first uploads of the same bytes leave one file",
+  async fn() {
+    const bytes = new TextEncoder().encode("concurrent first uploads");
+    const hash = await sha256Hex(bytes);
+    const put = (contentType: string) =>
+      fetchNoAuth("/upload", {
+        method: "PUT",
+        headers: { "Content-Length": String(bytes.byteLength), "Content-Type": contentType },
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes.slice());
+            controller.close();
+          },
+        }),
+      });
+
+    const responses = await Promise.all([put("text/plain"), put("image/png")]);
+    assertEquals(responses.map((res) => res.status).sort(), [200, 201]);
+    const descriptors = await Promise.all(responses.map((res) => res.json()));
+    assertEquals(descriptors[0].sha256, hash);
+    assertEquals(descriptors[0].url, descriptors[1].url);
+    assertEquals(descriptors[0].type, descriptors[1].type);
+    assertEquals((await storedFiles(hash)).length, 1);
+    assertEquals(await stagingEntries(), []);
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /upload: duplicate cleanup failure returns 500",
+  async fn() {
+    class FailingAbortStorage extends LocalStorage {
+      override async abortWrite(session: WriteSession): Promise<void> {
+        await super.abortWrite(session);
+        throw new Error("simulated staged duplicate cleanup failure");
+      }
+    }
+
+    const failingDb = await initDb({ path: join(tmpDir, "duplicate-cleanup-failure.db") });
+    const failingStorage = new FailingAbortStorage(join(tmpDir, "blobs-duplicate-cleanup-failure"));
+    await failingStorage.setup();
+    const failingConfig = ConfigSchema.parse({
+      publicDomain: "localhost",
+      upload: { requireAuth: true, enabled: true },
+    });
+    const failingApp = await buildApp(failingDb, failingStorage, failingConfig);
+    const bytes = new TextEncoder().encode("duplicate cleanup failure");
+    const hash = await sha256Hex(bytes);
+    const put = (contentType: string) =>
+      failingApp.fetch(
         new Request("http://localhost/upload", {
           method: "PUT",
           headers: {
-            "Content-Length": "32",
-            "Content-Type": "application/octet-stream",
-            "X-SHA-256": hash,
+            "Content-Length": String(bytes.byteLength),
+            "Content-Type": contentType,
+            Authorization: encodeAuth(makeUploadAuth({ hash })),
           },
-          body: new Uint8Array(33),
+          body: bytes.slice(),
         }),
       );
-      assertEquals(oversized.status, 413);
-      await oversized.body?.cancel();
+
+    try {
+      const first = await put("text/plain");
+      assertEquals(first.status, 201);
+      await first.body?.cancel();
+
+      const second = await put("application/json");
+      assertEquals(second.status, 500);
+      await second.body?.cancel();
+
+      const names = [];
+      for await (const entry of Deno.readDir(failingStorage.dir)) {
+        if (entry.name.startsWith(hash)) names.push(entry.name);
+      }
+      assertEquals(names, [`${hash}.txt`]);
     } finally {
-      smallDb.close();
+      failingDb.close();
     }
   },
   ...testOpts,
