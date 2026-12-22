@@ -208,6 +208,13 @@ upload:
   # Enables closed/invite-only servers. Only meaningful with pubkey-scoped rules.
   requirePubkeyInRule: false
 
+  # Timeout (ms) without request-body data before an upload to /upload or /media
+  # is abandoned with 408 and its upload worker slot released. The timer resets
+  # on every chunk, so only a client that stops sending is cut.
+  # 0 = no timeout (not recommended: a stalled client then holds a worker slot
+  # for as long as it keeps its connection open).
+  bodyIdleTimeout: 60000
+
 # ---------------------------------------------------------------------------
 # Mirror  (BUD-04)
 # ---------------------------------------------------------------------------
