@@ -6,6 +6,10 @@
 
 - Keep a blob's last-access time from moving backwards when another owner re-uploads or mirrors it through `PUT /upload`, `PUT /mirror`, or
   `PUT /media`, so `basis: accessed` retention rules no longer prune recently read blobs.
+- Require `PUT /upload` with `X-SHA-256` to send the blob's bytes before granting ownership of a stored blob, answering `409` when the body's
+  size or hash does not match.
+- Store a blob's bytes once per SHA-256: re-uploading them through `PUT /upload` with a different `Content-Type` no longer leaves a second
+  file that `DELETE`, pruning, and moderation cannot remove, and answers `200` with the stored descriptor.
 
 ## 6.5.1 - 2026-12-21
 

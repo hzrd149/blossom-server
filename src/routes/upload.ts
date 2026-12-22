@@ -8,15 +8,20 @@
  *   3. Content-Length > maxSize → 413 (body never read)
  *   4. MIME type allowlist check → 415
  *   5. X-SHA-256 format + auth x-tag validation; banned pubkey / banned X-SHA-256 → 403
- *   6. Dedup check (hasBlob) → fast return if already stored
+ *   6. Dedup admission: a stored row for X-SHA-256 must match Content-Length → 409 otherwise
+ *      (body never read). Dedup bodies are hashed like any upload, so ownership of a
+ *      stored blob is granted only on proof of possession.
  *   7. Pool worker available? → 503 if pool full (body never read)
- *   8. Generate tmpPath, dispatch stream to worker (zero-copy transfer)
+ *   8. Generate tmpPath, dispatch stream to worker (zero-copy transfer), capped at the
+ *      stored size for a dedup candidate or at maxSize otherwise
  *   9. Await { hash, size } from worker
  *  10. Verify computed hash === X-SHA-256 header (if provided) — worker also checks,
  *      but we re-verify here before committing. Banned hash → 403
- *  11. Deno.rename(tmpPath → <storageDir>/<hash>.<ext>) — atomic commit, main thread
+ *  11. Under a per-hash lease, re-read the row. A stored blob's staged bytes are discarded
+ *      and its descriptor returned with 200; otherwise commit the staged bytes
+ *      (Deno.rename tmpPath → <storageDir>/<hash>.<ext>, atomic, main thread)
  *  12. db.insertBlob() — metadata write, main thread
- *  13. Return BlobDescriptor JSON
+ *  13. Return BlobDescriptor JSON (201 for a newly stored blob, 200 for a stored one)
  *
  * Worker responsibilities (upload-worker.ts):
  *   - Open tmpPath for writing
@@ -28,18 +33,19 @@ import { Hono } from "@hono/hono";
 import { HTTPException } from "@hono/hono/http-exception";
 import type { Client } from "@libsql/client";
 import { ulid } from "@std/ulid";
-import { getBlob, hasBlob, insertBlob, isOwner } from "../db/blobs.ts";
+import { type BlobRecord, getBlob, hasBlob, insertBlob, isOwner, touchBlob } from "../db/blobs.ts";
 import { requireAuth, requireXTag } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { debug } from "../middleware/debug.ts";
 import { errorResponse } from "../middleware/errors.ts";
 import type { IBlobStorage } from "../storage/interface.ts";
+import { withBlobLock } from "../storage/blob-lock.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
 import type { Config } from "../config/schema.ts";
 import type { ServerRuntime } from "../runtime.ts";
 import { mimeToExt } from "../utils/mime.ts";
 import { type Nip94Tag, nip94Tags, optionalNip94Tags } from "../utils/nip94.ts";
-import { byteCapGuard, drainBody } from "../utils/streams.ts";
+import { byteCapGuard } from "../utils/streams.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
 import { getFileRule } from "../prune/rules.ts";
 import { extractDimensions } from "../optimize/dimensions.ts";
@@ -287,54 +293,30 @@ export function buildUploadRouter(
     // Derive file extension from MIME type — used for on-disk filename and URL
     const ext = mimeToExt(mimeType);
 
-    if (xSha256 && (await hasBlob(db, xSha256))) {
+    // A stored row for the declared hash makes this a dedup candidate. Ownership is
+    // granted only after the worker hashes the body, so a body that cannot be the
+    // blob is refused unread: a different length cannot produce the declared hash.
+    let dedupExisting: BlobRecord | null = null;
+    if (xSha256) {
       const existing = await getBlob(db, xSha256);
       if (existing) {
-        // Drain rather than cancel while the body remains within maxSize so a
-        // successful 200 response does not reset a client that is still sending.
-        // Only reached when the client skipped the BUD-06 dedup preflight.
-        const withinLimit = await drainBody(
-          ctx.req.raw.body,
-          config.upload.maxSize,
-        );
-        if (!withinLimit) {
+        if (contentLength !== existing.size) {
+          await ctx.req.raw.body?.cancel();
+          debug(debugPrefix, `rejected: dedup size mismatch — ${contentLength} != ${existing.size}`);
           return errorResponse(
             ctx,
-            413,
-            `File too large. Maximum allowed size is ${config.upload.maxSize} bytes`,
+            409,
+            `Hash mismatch: declared ${xSha256}, body is ${contentLength} bytes but the stored blob is ${existing.size} bytes`,
           );
         }
-        debug(
-          debugPrefix,
-          `dedup hit — returning existing blob ${xSha256.slice(0, 8)}`,
-        );
-        // Register this pubkey as an owner if they aren't already
-        if (auth && !(await isOwner(db, xSha256, auth.pubkey))) {
-          await insertBlob(db, existing, auth.pubkey);
-        }
-        const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
-        const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
-        const type = existing.type ?? "application/octet-stream";
-        return ctx.json(
-          {
-            url,
-            sha256: existing.sha256,
-            size: existing.size,
-            type,
-            uploaded: existing.uploaded,
-            nip94: nip94Tags({
-              url,
-              sha256: existing.sha256,
-              size: existing.size,
-              type,
-              tags: existing.nip94,
-            }),
-          } satisfies BlobDescriptor,
-        );
+        dedupExisting = existing;
       }
     }
 
-    const body = ctx.req.raw.body;
+    // A null body with a zero-byte dedup candidate is the whole blob (Content-Length already
+    // equals the stored size), so it is verified like any upload: as an empty stream.
+    const body = ctx.req.raw.body ??
+      (dedupExisting?.size === 0 ? new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }) : null);
     if (!body) {
       debug(debugPrefix, "rejected: empty request body");
       return errorResponse(ctx, 400, "Request body is empty");
@@ -361,8 +343,10 @@ export function buildUploadRouter(
     // Stream-side size cap: the Content-Length check above only validates
     // the DECLARED size — a client can lie and stream more. The guard errors
     // the stream the moment the cap is exceeded; the worker classifies it as
-    // BYTE_LIMIT and we map it to 413 below.
-    const cappedBody = body.pipeThrough(byteCapGuard(config.upload.maxSize));
+    // BYTE_LIMIT and we map it to 413 below. A dedup candidate is capped at the
+    // stored size: more bytes than the blob has cannot share its hash, so that
+    // case is a mismatch (409) rather than a size-limit rejection.
+    const cappedBody = body.pipeThrough(byteCapGuard(dedupExisting ? dedupExisting.size : config.upload.maxSize));
 
     const jobPromise = pool.dispatch(
       cappedBody,
@@ -407,6 +391,13 @@ export function buildUploadRouter(
         return errorResponse(ctx, 409, msg);
       }
       if (err instanceof WorkerJobError && err.errorType === "BYTE_LIMIT") {
+        if (dedupExisting) {
+          return errorResponse(
+            ctx,
+            409,
+            `Hash mismatch: declared ${xSha256}, body exceeds the stored size of ${dedupExisting.size} bytes`,
+          );
+        }
         return errorResponse(
           ctx,
           413,
@@ -450,57 +441,84 @@ export function buildUploadRouter(
     }
 
     const blobType = mimeType !== "application/octet-stream" ? mimeType : null;
-    const dim = await extractDimensions(session.tmpPath, blobType);
-    debug(debugPrefix, `dim=${dim ?? "none"}`);
+    // One stored file per hash. The lease serializes same-hash uploads in this process: the
+    // request that finds no row commits its staged bytes and fixes the type and URL; any other
+    // discards its staged bytes and returns the stored descriptor.
+    const { record: blobRecord, status } = await withBlobLock(db, hash, async () => {
+      const stored = await getBlob(db, hash);
+      if (stored) {
+        debug(debugPrefix, `duplicate upload — returning stored blob ${hash.slice(0, 8)}`);
+        try {
+          await storage.abortWrite(session);
+        } catch (cleanupErr) {
+          // → 500, like the deferred x-tag and ban paths above.
+          console.error(
+            `${debugPrefix} failed to remove staged duplicate upload ${session.tmpPath}: ${
+              cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+            }`,
+          );
+          throw cleanupErr;
+        }
+        // The body hashed to the stored hash, so an authenticated caller proved possession.
+        // A stored record never moves `accessed` backwards; the touch records this upload as an access.
+        if (auth && !(await isOwner(db, stored.sha256, auth.pubkey))) await insertBlob(db, stored, auth.pubkey);
+        await touchBlob(db, hash, Math.floor(Date.now() / 1000));
+        return { record: stored, status: 200 as const };
+      }
 
-    debug(debugPrefix, `commitWrite start hash=${hash} ext=${ext}`);
-    const t0 = Date.now();
-    try {
-      await storage.commitWrite(session, hash, ext);
-      const t1 = Date.now();
-      debug(debugPrefix, `commitWrite complete elapsed=${t1 - t0}ms`);
-    } catch (err) {
-      await storage.abortWrite(session).catch(() => {});
-      throw err;
-    }
+      const dim = await extractDimensions(session.tmpPath, blobType);
+      debug(debugPrefix, `dim=${dim ?? "none"}`);
 
-    const now = Math.floor(Date.now() / 1000);
-    const blobRecord = {
-      sha256: hash,
-      size,
-      type: blobType,
-      uploaded: now,
-      nip94: optionalNip94Tags({ dim }),
-    };
-    debug(debugPrefix, `insertBlob start hash=${hash}`);
-    const t2 = Date.now();
-    await insertBlob(db, blobRecord, auth?.pubkey ?? "anonymous");
-    const t3 = Date.now();
-    debug(debugPrefix, `insertBlob complete elapsed=${t3 - t2}ms`);
+      debug(debugPrefix, `commitWrite start hash=${hash} ext=${ext}`);
+      const t0 = Date.now();
+      try {
+        await storage.commitWrite(session, hash, ext);
+        const t1 = Date.now();
+        debug(debugPrefix, `commitWrite complete elapsed=${t1 - t0}ms`);
+      } catch (err) {
+        await storage.abortWrite(session).catch(() => {});
+        throw err;
+      }
+
+      const now = Math.floor(Date.now() / 1000);
+      const candidate: BlobRecord = {
+        sha256: hash,
+        size,
+        type: blobType,
+        uploaded: now,
+        nip94: optionalNip94Tags({ dim }),
+      };
+      debug(debugPrefix, `insertBlob start hash=${hash}`);
+      const t2 = Date.now();
+      await insertBlob(db, candidate, auth?.pubkey ?? "anonymous");
+      const t3 = Date.now();
+      debug(debugPrefix, `insertBlob complete elapsed=${t3 - t2}ms`);
+      return { record: candidate, status: 201 as const };
+    });
 
     debug(
       debugPrefix,
-      `upload complete — ${hash} (${size} bytes, ${blobRecord.type ?? "application/octet-stream"})`,
+      `upload complete — ${hash} (${blobRecord.size} bytes, ${blobRecord.type ?? "application/octet-stream"})`,
     );
     const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
-    const url = getBlobUrl(hash, blobRecord.type, baseUrl);
+    const url = getBlobUrl(blobRecord.sha256, blobRecord.type, baseUrl);
     const type = blobRecord.type ?? "application/octet-stream";
     return ctx.json(
       {
         url,
-        sha256: hash,
-        size,
+        sha256: blobRecord.sha256,
+        size: blobRecord.size,
         type,
-        uploaded: now,
+        uploaded: blobRecord.uploaded,
         nip94: nip94Tags({
           url,
-          sha256: hash,
-          size,
+          sha256: blobRecord.sha256,
+          size: blobRecord.size,
           type,
           tags: blobRecord.nip94,
         }),
       } satisfies BlobDescriptor,
-      201,
+      status,
     );
   });
 
