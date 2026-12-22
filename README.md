@@ -14,7 +14,7 @@ hash. Built with [Deno 2](https://deno.com), [Hono](https://hono.dev), and [LibS
 - **BUD-09** — Blob reports (`PUT /report`) accepting NIP-56 kind:1984 events
 - **BUD-11** — Nostr-signed event authentication (kind 24242)
 - Zero-copy streaming uploads — no body buffering, SHA-256 computed in a dedicated worker pool
-- Content-addressed deduplication — re-uploading an existing hash skips the write
+- Content-addressed deduplication — re-uploading an existing hash skips the write; the body is hashed before ownership is granted
 - Configurable storage retention rules with MIME-type glob patterns and per-pubkey scoping
 - Automatic prune loop — expired blobs are removed on a configurable timer
 - Local filesystem and S3-compatible storage backends
@@ -474,14 +474,12 @@ deno fmt
 
 ## Migrating from the Legacy Node.js Server
 
-If you have an existing database from the original Node.js blossom-server, the migration script imports all blob metadata atomically:
+If you have an existing database from the original Node.js blossom-server, the migration runs by itself; there is no separate task to run. Start the server with
+`database.path` pointing at the legacy SQLite file (`deno task start`). Before the database is opened, the server detects the legacy schema, moves the file
+aside as a `<file>.bak` backup, and imports all blob metadata into a fresh database with the Deno server's schema, printing its progress.
 
-```sh
-deno task migrate-from-legacy
-```
-
-The script reads the legacy SQLite database, imports all records into the Deno server's schema, and performs an atomic file swap. Blob files on disk are left
-untouched.
+If the imported row counts do not match, the backup is restored and the server exits. A successful migration keeps the backup. Blob files on disk are left
+untouched. Remote databases (`database.url`) are never migrated.
 
 ## License
 
