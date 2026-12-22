@@ -1,5 +1,14 @@
 # blossom-server
 
+## Unreleased
+
+### Patch Changes
+
+- Report the shared blobs and thumbnails that a `unique` admin user ban leaves available, with their owners, in the `POST /admin/api/bans/pubkeys` result and
+  the ban dialog, so co-owners added by any key cannot silently keep content online.
+- Delete a blob's unused generated thumbnails with admin blob deletion and user-content deletion (`DELETE /admin/api/blobs/:sha256`,
+  `DELETE /admin/api/users/:pubkey`).
+
 ## 6.5.1 - 2026-12-21
 
 ### Patch Changes

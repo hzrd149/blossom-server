@@ -41,6 +41,11 @@ The independent `scope` is `unique` (default) or `all`:
 Exclusively used generated thumbnails follow affected parent blobs. Thumbnails owned by others or used by unrelated parents are preserved unless explicitly
 included as owned blobs in `all` scope. Scope has no effect on `keep`.
 
+What `unique` leaves out is decided by the other owners, and any Nostr key can make a blob shared by re-uploading its bytes. A blob that a second key uploaded
+before the ban therefore stays available, served, and owned by every owner, including the banned pubkey. The ban reports each skipped blob with its owners, so
+the administrator can repeat the ban with scope `all` when the other owners are not wanted either. A generated thumbnail that another key owns is skipped by
+both scopes: ban or delete it from its blob page.
+
 Removing a pubkey ban restores the ability to upload. It does not lift blob bans or restore deleted content. Blob bans are managed separately in Moderation.
 
 ### Enforcement
@@ -139,6 +144,13 @@ Mounted under `/admin/api`, protected by the console's HTTP Basic Auth.
 | `DELETE /bans/blobs/:sha256/content` | Delete one stored banned file, retaining its ban and reports.                                                                      |
 | `DELETE /bans/blobs/:sha256`         | Lift a blob ban.                                                                                                                   |
 | `GET /moderation/blobs/:ref`         | Ban status of a hash or blob URL: `{ sha256, stored, ban }`.                                                                       |
+
+`POST /bans/pubkeys` returns `{ pubkey, removedOwnership, deleted, banned, skipped, skippedCount }`. `skippedCount` is the number of blobs the scope left
+available, and `skipped` lists the first 500 of them, owned blobs first. Each entry carries the `sha256`, its current `owners` sorted (including the banned
+pubkey while it still owns the blob), the parent it is a generated `thumbnailOf` as stored before the ban was applied (`null` for ordinary blobs), and `owned`,
+which is false when the entry is only a thumbnail of an affected parent. The ban does not change skipped blobs: `unique` leaves shared blobs to all owners, and
+a thumbnail that has an owner or serves an unaffected parent stays in both scopes. `keep` and a ban that reaches everything report an empty `skipped` list and
+`skippedCount` `0`.
 
 Report moderation gains a `ban-blob` action (`POST /reports/:id/ban-blob`, optional body `{ category?, note? }`) alongside `dismiss` and `delete-blob`. The
 category defaults to the report type when it is a ban category, otherwise `other`. The blob and user pages gain ban actions.
