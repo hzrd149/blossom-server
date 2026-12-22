@@ -25,6 +25,7 @@ import { extractDimensions } from "../optimize/dimensions.ts";
 import { createThumbnail } from "../optimize/thumbnail.ts";
 import { getFileRule } from "../prune/rules.ts";
 import type { IBlobStorage } from "../storage/interface.ts";
+import { withBlobLock } from "../storage/blob-lock.ts";
 import { type Nip94Tag, nip94Tags, optionalNip94Tags } from "../utils/nip94.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
@@ -156,18 +157,22 @@ async function storePreparedThumbnail(
   if (await opts.moderation.isHashBanned(opts.thumbnail.sha256)) {
     throw new Error(`thumbnail ${opts.thumbnail.sha256} is banned`);
   }
-  await opts.storage.commitFile(
-    opts.thumbnail.path,
-    opts.thumbnail.sha256,
-    opts.thumbnail.ext,
-  );
-  await insertBlobRecord(opts.db, {
-    sha256: opts.thumbnail.sha256,
-    size: opts.thumbnail.size,
-    type: opts.thumbnail.type,
-    uploaded: opts.now,
-    nip94: optionalNip94Tags({ dim: opts.thumbnail.dim }),
+  // One stored file per hash. Thumbnail bytes that are already stored (for example uploaded
+  // through /upload under another type) are linked, not committed a second time.
+  const committed = await withBlobLock(opts.db, opts.thumbnail.sha256, async () => {
+    if (await getBlob(opts.db, opts.thumbnail.sha256)) return false;
+    await opts.storage.commitFile(opts.thumbnail.path, opts.thumbnail.sha256, opts.thumbnail.ext);
+    await insertBlobRecord(opts.db, {
+      sha256: opts.thumbnail.sha256,
+      size: opts.thumbnail.size,
+      type: opts.thumbnail.type,
+      uploaded: opts.now,
+      nip94: optionalNip94Tags({ dim: opts.thumbnail.dim }),
+    });
+    return true;
   });
+  // Callers null their reference after a successful return, so the uncommitted file goes here.
+  if (!committed) await Deno.remove(opts.thumbnail.path).catch(() => {});
   await insertMediaThumbnail(opts.db, opts.parentSha256, opts.thumbnail.sha256);
 
   return [

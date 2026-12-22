@@ -12,7 +12,7 @@
  * application/x-executable triggers 415 Unsupported Media Type.
  */
 
-import { assertEquals, assertMatch } from "@std/assert";
+import { assert, assertEquals, assertMatch } from "@std/assert";
 import { encodeBase64Url } from "@std/encoding/base64url";
 import { encodeHex } from "@std/encoding/hex";
 import { crypto as stdCrypto } from "@std/crypto";
@@ -28,7 +28,7 @@ import { ConfigSchema } from "../../src/config/schema.ts";
 import type { Hono } from "@hono/hono";
 import type { Client } from "@libsql/client";
 import type { BlossomVariables } from "../../src/middleware/auth.ts";
-import { getMediaDerivative } from "../../src/db/blobs.ts";
+import { deleteBlob, getMediaDerivative, getMediaThumbnail } from "../../src/db/blobs.ts";
 import { mediaGate } from "../../src/optimize/limits.ts";
 
 // ---------------------------------------------------------------------------
@@ -82,6 +82,7 @@ const testOpts = { sanitizeOps: false, sanitizeResources: false } as const;
 let app: Hono<{ Variables: BlossomVariables }>;
 let restrictedApp: Hono<{ Variables: BlossomVariables }>;
 let db: Client;
+let storage: LocalStorage;
 let tmpDir: string;
 let cleanup: () => Promise<void>;
 
@@ -94,7 +95,7 @@ Deno.test({
     const dbConfig = { path: dbPath };
 
     db = await initDb(dbConfig);
-    const storage = new LocalStorage(storageDir);
+    storage = new LocalStorage(storageDir);
     await storage.setup();
 
     // Initialize the pool singleton once — shared across all tests in this file
@@ -692,6 +693,94 @@ Deno.test({
     );
     assertEquals(res.status, 409);
     await res.body?.cancel();
+  },
+  ...testOpts,
+});
+
+// ---------------------------------------------------------------------------
+// PUT /media — thumbnails: one stored file per hash
+// ---------------------------------------------------------------------------
+
+Deno.test({
+  name: "PUT /media: a thumbnail whose bytes are already stored is linked, not committed twice",
+  async fn() {
+    // Large enough to be shrunk, so /media generates a thumbnail for the optimized output.
+    const png = new Uint8Array(
+      await sharp({
+        create: { width: 800, height: 600, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } },
+      }).png().toBuffer(),
+    );
+    const putMedia = () =>
+      app.fetch(
+        new Request("http://localhost/media", {
+          method: "PUT",
+          headers: { "Content-Length": String(png.byteLength), "Content-Type": "image/png" },
+          body: png.slice(),
+        }),
+      );
+    const filesFor = async (hash: string): Promise<string[]> => {
+      const names = [];
+      for await (const entry of Deno.readDir(storage.dir)) {
+        if (entry.name.startsWith(hash)) names.push(entry.name);
+      }
+      return names.sort();
+    };
+    const thumbOf = (descriptor: { nip94: string[][] }): string => {
+      const tag = descriptor.nip94.find((candidate) => candidate[0] === "thumb");
+      assert(tag, "expected a thumb tag");
+      return tag[2];
+    };
+
+    const first = await putMedia();
+    assertEquals(first.status, 201);
+    const firstDescriptor = await first.json() as { sha256: string; nip94: string[][] };
+    const thumbHash = thumbOf(firstDescriptor);
+    assertEquals((await getMediaThumbnail(db, firstDescriptor.sha256))?.sha256, thumbHash);
+    const firstThumbFiles = await filesFor(thumbHash);
+    assertEquals(firstThumbFiles.length, 1);
+
+    // The stored thumbnail bytes, fetched as any client can.
+    const stored = await app.fetch(new Request(`http://localhost/${thumbHash}`));
+    assertEquals(stored.status, 200);
+    const thumbBytes = new Uint8Array(await stored.arrayBuffer());
+    assertEquals(await sha256Hex(thumbBytes), thumbHash);
+
+    // Remove the parent and its thumbnail the way DELETE does: rows, then files.
+    assertEquals(await deleteBlob(db, firstDescriptor.sha256), true);
+    assertEquals(await deleteBlob(db, thumbHash), true);
+    for (const name of [...firstThumbFiles, ...(await filesFor(firstDescriptor.sha256))]) {
+      await Deno.remove(join(storage.dir, name));
+    }
+
+    // The same bytes arrive through /upload under another type and are stored as <thumb>.png.
+    const uploadApp = await buildApp(
+      db,
+      storage,
+      ConfigSchema.parse({
+        publicDomain: "localhost",
+        storage: { rules: [{ type: "image/*", expiration: "1 month" }] },
+        upload: { requireAuth: false, enabled: true },
+      }),
+    );
+    const upload = await uploadApp.fetch(
+      new Request("http://localhost/upload", {
+        method: "PUT",
+        headers: { "Content-Length": String(thumbBytes.byteLength), "Content-Type": "image/png" },
+        body: thumbBytes.slice(),
+      }),
+    );
+    assertEquals(upload.status, 201);
+    await upload.body?.cancel();
+    assertEquals(await filesFor(thumbHash), [`${thumbHash}.png`]);
+
+    // /media derives the same thumbnail again: linked to the new parent, not committed a second time.
+    const second = await putMedia();
+    assertEquals(second.status, 201);
+    const secondDescriptor = await second.json() as { sha256: string; nip94: string[][] };
+    assertEquals(secondDescriptor.sha256, firstDescriptor.sha256);
+    assertEquals(thumbOf(secondDescriptor), thumbHash);
+    assertEquals((await getMediaThumbnail(db, secondDescriptor.sha256))?.sha256, thumbHash);
+    assertEquals(await filesFor(thumbHash), [`${thumbHash}.png`]);
   },
   ...testOpts,
 });
