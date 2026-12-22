@@ -1,17 +1,17 @@
 /**
- * E2E: the dedup grant of PUT /mirror against a concurrent DELETE.
+ * E2E: the dedup grants of PUT /mirror and PUT /media against a concurrent DELETE.
  *
  * A dedup grant reads the stored row of the blob the request has just proved possession of, then
  * writes an owner row. A DELETE or prune cycle that removes the row and its file between the two
  * leaves the grant to re-create the row without a file. PUT /upload holds the hash's lease around
- * the lookup and the grant; this test holds the mirror grant to the same standard.
+ * the lookup and the grant; these tests hold the mirror and media grants to the same standard.
  *
  * The interleaving is injected at the database boundary. The app runs on a Client that, the first
  * time a route reads the stored row, sends the owner's DELETE of that hash. The DELETE takes the
  * hash's lease like any other: it runs at once when the route holds none, which is the open window,
  * and otherwise it waits until the grant is done, which is what the lease is for.
  *
- * The test starts its own app on a real database, local storage and the shared worker pool.
+ * Every test starts its own app on a real database, local storage and the shared worker pool.
  * sanitizeOps/sanitizeResources are off because the pool's MessagePorts outlive individual tests.
  */
 
@@ -24,8 +24,9 @@ import { crypto as stdCrypto } from "@std/crypto";
 import { join } from "@std/path";
 import type { NostrEvent } from "nostr-tools";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
+import sharp from "sharp";
 import { type Config, ConfigSchema } from "../../src/config/schema.ts";
-import { getBlob } from "../../src/db/blobs.ts";
+import { getBlob, getMediaDerivative } from "../../src/db/blobs.ts";
 import { initDb } from "../../src/db/client.ts";
 import type { BlossomVariables } from "../../src/middleware/auth.ts";
 import { buildApp } from "../../src/server.ts";
@@ -99,6 +100,7 @@ function clientHookedOnRowRead(db: Client, hash: string, onRead: () => Promise<v
 interface Server {
   db: Client;
   storage: LocalStorage;
+  tmpDir: string;
   /** Builds the app on a Client that sends the owner's DELETE of `hash` once a route has read its stored row. */
   appWithDeleteOnRowRead(
     hash: string,
@@ -140,7 +142,7 @@ async function withServer(fn: (server: Server) => Promise<void>): Promise<void> 
   };
 
   try {
-    await fn({ db, storage, appWithDeleteOnRowRead });
+    await fn({ db, storage, tmpDir, appWithDeleteOnRowRead });
   } finally {
     pool.shutdown();
     db.close();
@@ -158,6 +160,10 @@ function testConfig(extra: Record<string, unknown>): Config {
     ...extra,
   });
 }
+
+// ---------------------------------------------------------------------------
+// PUT /mirror
+// ---------------------------------------------------------------------------
 
 Deno.test({
   name: "PUT /mirror: a DELETE between the dedup lookup and the ownership grant leaves no row without its file",
@@ -206,3 +212,79 @@ Deno.test({
   },
   ...testOpts,
 });
+
+// ---------------------------------------------------------------------------
+// PUT /media
+// ---------------------------------------------------------------------------
+
+/** A 1x1 PNG whose optimized form /media derives deterministically. */
+async function onePixelPng(): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(
+    await sharp({ create: { width: 1, height: 1, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } } }).png().toBuffer(),
+  );
+}
+
+const mediaConfig = (tmpDir: string) =>
+  testConfig({
+    media: { enabled: true, requireAuth: false, requirePubkeyInRule: false, thumbnail: { enabled: false }, tmpDir: join(tmpDir, "media-tmp") },
+  });
+
+function putMedia(
+  app: Hono<{ Variables: BlossomVariables }>,
+  png: Uint8Array,
+  originalHash: string,
+  secretKey: Uint8Array,
+): Promise<Response> {
+  return Promise.resolve(
+    app.fetch(
+      new Request("http://localhost/media", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "image/png",
+          "Content-Length": String(png.byteLength),
+          Authorization: authHeader("media", originalHash, secretKey),
+        },
+        body: png.slice(),
+      }),
+    ),
+  );
+}
+
+for (const via of ["derivative mapping", "stored optimized blob"] as const) {
+  Deno.test({
+    name: `PUT /media: a DELETE between the dedup lookup through the ${via} and the ownership grant leaves no row without its file`,
+    async fn() {
+      await withServer(async ({ db, storage, tmpDir, appWithDeleteOnRowRead }) => {
+        const png = await onePixelPng();
+        const originalHash = await sha256Hex(png);
+        const ownerSk = generateSecretKey();
+        const otherSk = generateSecretKey();
+        const config = mediaConfig(tmpDir);
+
+        // The owner's first upload stores the optimized blob and maps the original to it.
+        const first = await putMedia(await buildApp(db, storage, config), png, originalHash, ownerSk);
+        assertEquals(first.status, 201);
+        const stored = await first.json() as { sha256: string };
+        assertEquals(await getMediaDerivative(db, originalHash), stored.sha256);
+        if (via === "stored optimized blob") {
+          // Without the mapping the next upload optimizes again and dedups on the stored optimized blob.
+          await db.execute({ sql: "DELETE FROM media_derivatives WHERE original_sha256 = ?", args: [originalHash] });
+        }
+
+        // The second upload derives the same optimized blob; the owner's DELETE lands on the dedup lookup.
+        const { app, deletion } = await appWithDeleteOnRowRead(stored.sha256, ownerSk, config);
+        const second = await putMedia(app, png, originalHash, otherSk);
+        assertEquals(second.status, 201);
+        assertEquals((await second.json() as { sha256: string }).sha256, stored.sha256);
+        assertEquals((await deletion()).status, 204);
+
+        // The grant came first, so the owner only gave up their own copy: the blob stays for the new owner, file included.
+        assertEquals((await getBlob(db, stored.sha256))?.sha256, stored.sha256);
+        assertEquals(await storedFiles(storage, stored.sha256), [`${stored.sha256}.webp`]);
+        assertEquals(await ownersOf(db, stored.sha256), [getPublicKey(otherSk)]);
+        assertEquals(await getMediaDerivative(db, originalHash), stored.sha256);
+      });
+    },
+    ...testOpts,
+  });
+}
