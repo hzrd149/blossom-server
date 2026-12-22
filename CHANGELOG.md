@@ -1,5 +1,12 @@
 # blossom-server
 
+## Unreleased
+
+### Patch Changes
+
+- `DELETE /:sha256` no longer removes a generated media thumbnail's file while its parent blob is still stored; thumbnails are removed together with their
+  parent, as documented.
+
 ## 6.5.1 - 2026-12-21
 
 ### Patch Changes

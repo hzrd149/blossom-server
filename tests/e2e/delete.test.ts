@@ -10,14 +10,16 @@
  */
 
 import type { Hono } from "@hono/hono";
+import type { Client } from "@libsql/client";
 import { assertEquals } from "@std/assert";
 import { crypto as stdCrypto } from "@std/crypto";
 import { encodeBase64Url } from "@std/encoding/base64url";
 import { encodeHex } from "@std/encoding/hex";
 import { join } from "@std/path";
 import type { NostrEvent } from "nostr-tools";
-import { finalizeEvent, generateSecretKey } from "nostr-tools/pure";
+import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { ConfigSchema } from "../../src/config/schema.ts";
+import { countOwners, getBlob, getMediaThumbnail, insertBlob, insertBlobRecord, insertMediaThumbnail } from "../../src/db/blobs.ts";
 import { initDb } from "../../src/db/client.ts";
 import type { BlossomVariables } from "../../src/middleware/auth.ts";
 import { buildApp } from "../../src/server.ts";
@@ -29,6 +31,7 @@ import { initPool } from "../../src/workers/pool.ts";
 // ---------------------------------------------------------------------------
 
 const sk = generateSecretKey();
+const sk2 = generateSecretKey();
 
 /** Compute SHA-256 of bytes and return lowercase hex. */
 async function sha256Hex(data: Uint8Array): Promise<string> {
@@ -102,6 +105,8 @@ function makeUnscopedDeleteAuth(): NostrEvent {
 // ---------------------------------------------------------------------------
 
 let appWithAuth: Hono<{ Variables: BlossomVariables }>;
+let db: Client;
+let storageDir: string;
 let tmpDir: string;
 let blobHash: string;
 let cleanup: () => Promise<void>;
@@ -114,10 +119,10 @@ Deno.test({
   async fn() {
     tmpDir = await Deno.makeTempDir({ prefix: "blossom_e2e_delete_" });
     const dbPath = join(tmpDir, "test.db");
-    const storageDir = join(tmpDir, "blobs");
+    storageDir = join(tmpDir, "blobs");
     const dbConfig = { path: dbPath };
 
-    const db = await initDb(dbConfig);
+    db = await initDb(dbConfig);
     const storage = new LocalStorage(storageDir);
     await storage.setup();
 
@@ -240,7 +245,6 @@ Deno.test({
   name: "DELETE blob: non-owner returns 403",
   async fn() {
     // Upload a blob with sk2 (second key)
-    const sk2 = generateSecretKey();
     const blobData2 = new TextEncoder().encode("non-owner test blob abc");
     const hash2 = await sha256Hex(blobData2);
     const uploadAuth2 = makeUploadAuth(hash2, sk2);
@@ -330,6 +334,105 @@ Deno.test({
     assertEquals(res.status, 204);
     const body = await res.text();
     assertEquals(body, "");
+  },
+  ...testOpts,
+});
+
+// ---------------------------------------------------------------------------
+// DELETE /<sha256> — generated thumbnail guard
+// ---------------------------------------------------------------------------
+
+/** Whether a regular file exists at the given path. */
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    return (await Deno.stat(path)).isFile;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Seed an owned parent blob (image/png, owner `sk`) with an ownerless linked
+ * thumbnail (image/webp) plus both files on disk, as /media produces.
+ */
+async function seedLinkedThumbnail(label: string): Promise<{ parentHash: string; thumbHash: string }> {
+  const parentData = new TextEncoder().encode(`${label} parent content`);
+  const thumbData = new TextEncoder().encode(`${label} thumbnail content`);
+  const parentHash = await sha256Hex(parentData);
+  const thumbHash = await sha256Hex(thumbData);
+  const now = Math.floor(Date.now() / 1000);
+
+  await insertBlob(db, { sha256: parentHash, size: parentData.byteLength, type: "image/png", uploaded: now, nip94: null }, getPublicKey(sk));
+  await insertBlobRecord(db, { sha256: thumbHash, size: thumbData.byteLength, type: "image/webp", uploaded: now, nip94: null });
+  await insertMediaThumbnail(db, parentHash, thumbHash);
+  await Deno.writeFile(join(storageDir, `${parentHash}.png`), parentData);
+  await Deno.writeFile(join(storageDir, `${thumbHash}.webp`), thumbData);
+
+  return { parentHash, thumbHash };
+}
+
+Deno.test({
+  name: "DELETE blob: sole owner of a linked thumbnail cannot purge it",
+  async fn() {
+    const { parentHash, thumbHash } = await seedLinkedThumbnail("guard-claim");
+
+    // Make sk2 the thumbnail's sole owner by seeding the owners row directly —
+    // generated thumbnails are ownerless until a claim grants ownership.
+    await db.execute({
+      sql: "INSERT INTO owners (blob, pubkey, uploaded) VALUES (?, ?, ?)",
+      args: [thumbHash, getPublicKey(sk2), Math.floor(Date.now() / 1000)],
+    });
+
+    const res = await appWithAuth.fetch(
+      new Request(`http://localhost/${thumbHash}`, {
+        method: "DELETE",
+        headers: { Authorization: encodeAuth(makeDeleteAuth(thumbHash, sk2)) },
+      }),
+    );
+    assertEquals(res.status, 204);
+    assertEquals(await res.text(), "");
+
+    // The claimant's owner row is gone, but the blob, link, and file survive.
+    assertEquals((await getBlob(db, thumbHash))?.sha256, thumbHash);
+    assertEquals(await countOwners(db, thumbHash), 0);
+    assertEquals((await getMediaThumbnail(db, parentHash))?.sha256, thumbHash);
+    assertEquals(await fileExists(join(storageDir, `${thumbHash}.webp`)), true);
+
+    const stillPresent = await appWithAuth.fetch(new Request(`http://localhost/${thumbHash}`));
+    assertEquals(stillPresent.status, 200);
+    await stillPresent.body?.cancel();
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "DELETE blob: a thumbnail whose parent is gone deletes normally",
+  async fn() {
+    const { parentHash, thumbHash } = await seedLinkedThumbnail("guard-unlinked");
+
+    await db.execute({
+      sql: "INSERT INTO owners (blob, pubkey, uploaded) VALUES (?, ?, ?)",
+      args: [thumbHash, getPublicKey(sk2), Math.floor(Date.now() / 1000)],
+    });
+
+    // Drop the parent's thumbnail link row — without it the thumbnail is no
+    // longer the thumbnail of a stored parent and deletes like any owned blob.
+    await db.execute({
+      sql: "DELETE FROM media_thumbnails WHERE parent_sha256 = ?",
+      args: [parentHash],
+    });
+
+    const res = await appWithAuth.fetch(
+      new Request(`http://localhost/${thumbHash}`, {
+        method: "DELETE",
+        headers: { Authorization: encodeAuth(makeDeleteAuth(thumbHash, sk2)) },
+      }),
+    );
+    assertEquals(res.status, 204);
+    await res.body?.cancel();
+
+    assertEquals(await getBlob(db, thumbHash), null);
+    assertEquals(await fileExists(join(storageDir, `${thumbHash}.webp`)), false);
   },
   ...testOpts,
 });
