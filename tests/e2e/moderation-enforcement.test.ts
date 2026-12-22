@@ -360,7 +360,7 @@ Deno.test({
         headers: { "Content-Type": "application/json", Authorization: auth(userSk, "upload", [hash]) },
         body: JSON.stringify({ url: `https://1.1.1.1/${hash}` }),
       });
-      assertEquals(res.status, 200);
+      assertEquals(res.status, 201);
       await res.body?.cancel();
       assert(await isStored(hash));
     } finally {

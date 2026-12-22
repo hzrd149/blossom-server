@@ -21,13 +21,13 @@ const allowedSk = generateSecretKey();
 const allowedPk = getPublicKey(allowedSk);
 const strangerSk = generateSecretKey();
 
-function authHeader(sk: Uint8Array): string {
+function authHeader(sk: Uint8Array, hash?: string): string {
   const now = Math.floor(Date.now() / 1000);
   const ev: NostrEvent = finalizeEvent(
     {
       kind: 24242,
       created_at: now,
-      tags: [["t", "upload"], ["expiration", String(now + 600)]],
+      tags: [["t", "upload"], ["expiration", String(now + 600)], ...(hash ? [["x", hash]] : [])],
       content: "mirror test",
     },
     sk,
@@ -219,13 +219,72 @@ Deno.test({
         );
 
       const first = await mirror();
-      assertEquals(first.status, 200);
+      assertEquals(first.status, 201);
       const firstDescriptor = await first.json() as { sha256: string };
 
       const second = await mirror();
       assertEquals(second.status, 200);
       const secondDescriptor = await second.json() as { sha256: string };
       assertEquals(secondDescriptor.sha256, firstDescriptor.sha256);
+
+      const tempFiles = [];
+      for await (const entry of Deno.readDir(storage.tmpDir)) {
+        tempFiles.push(entry.name);
+      }
+      assertEquals(tempFiles, []);
+    } finally {
+      globalThis.fetch = originalFetch;
+      pool.shutdown();
+      db.close();
+      await Deno.remove(tmpDir, { recursive: true });
+    }
+  },
+  ...testOpts,
+});
+
+Deno.test({
+  name: "PUT /mirror: downloaded hash not in the auth x tags returns 409 and discards staging data",
+  async fn() {
+    const tmpDir = await Deno.makeTempDir({
+      prefix: "blossom_e2e_mirrormismatch_",
+    });
+    const dbPath = join(tmpDir, "test.db");
+    const db = await initDb({ path: dbPath });
+    const storage = new LocalStorage(join(tmpDir, "blobs"));
+    await storage.setup();
+    const pool = initPool(1, 4, 500, db, { path: dbPath });
+    const config = ConfigSchema.parse({
+      publicDomain: "localhost",
+      upload: { requireAuth: true, enabled: true },
+      mirror: { enabled: true, requireAuth: true },
+      storage: { rules: [{ type: "*", expiration: "1 month" }] },
+    });
+    const app: Hono<{ Variables: BlossomVariables }> = await buildApp(
+      db,
+      storage,
+      config,
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () =>
+      Promise.resolve(
+        new Response("unexpected bytes", {
+          headers: { "Content-Type": "text/plain" },
+        }),
+      );
+
+    try {
+      const res = await app.fetch(
+        new Request("http://localhost/mirror", {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: authHeader(allowedSk, "0".repeat(64)),
+          },
+          body: JSON.stringify({ url: "https://1.1.1.1/blob" }),
+        }),
+      );
+      assertEquals(res.status, 409);
+      await res.body?.cancel();
 
       const tempFiles = [];
       for await (const entry of Deno.readDir(storage.tmpDir)) {

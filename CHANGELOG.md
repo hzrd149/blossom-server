@@ -1,5 +1,11 @@
 # blossom-server
 
+## Unreleased
+
+### Patch Changes
+
+- Return `201` from `PUT /mirror` for newly stored blobs and `409` when the downloaded hash is not in the authorization `x` tags, as specified by BUD-04.
+
 ## 6.5.1 - 2026-12-21
 
 ### Patch Changes
