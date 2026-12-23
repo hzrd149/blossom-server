@@ -152,6 +152,15 @@ const UploadSchema = z.object({
     .describe(
       "When true, uploads are rejected unless the uploader's pubkey appears in at least one storage rule's pubkeys list. Enables closed/invite-only servers.",
     ),
+  bodyIdleTimeout: z
+    .number()
+    .int()
+    .min(0)
+    .max(2_147_483_647, "Must be at most 2147483647 ms (~24.8 days), the largest delay setTimeout supports")
+    .default(60_000)
+    .describe(
+      "Timeout in milliseconds without request-body data before an upload to PUT /upload or PUT /media is abandoned with 408 and its worker slot released. The timer resets on every chunk, so only a client that stops sending is cut. 0 = no timeout (not recommended). Default: 60 000 ms.",
+    ),
 });
 
 const ImageOptimizeSchema = z.object({
@@ -414,15 +423,25 @@ const MirrorSchema = z
       .min(0)
       .default(30_000)
       .describe(
-        "Timeout in milliseconds to establish the connection and receive response headers from the origin server. 0 = no timeout. Does not apply to body streaming — use bodyTimeout for that. Default: 30 000 ms.",
+        "Timeout in milliseconds to establish the connection and receive response headers from the origin server. 0 = no timeout. Does not apply to body streaming — use bodyIdleTimeout and bodyTimeout for that. Default: 30 000 ms.",
+      ),
+    bodyIdleTimeout: z
+      .number()
+      .int()
+      .min(0)
+      .max(2_147_483_647, "Must be at most 2147483647 ms (~24.8 days), the largest delay setTimeout supports")
+      .default(60_000)
+      .describe(
+        "Timeout in milliseconds without any body data from the origin server before the mirror is abandoned with 502. The timer resets on every chunk, so a slow but steady origin is never cut. 0 = no timeout (not recommended: a stalled origin then holds an upload worker slot indefinitely). Default: 60 000 ms.",
       ),
     bodyTimeout: z
       .number()
       .int()
       .min(0)
+      .max(2_147_483_647, "Must be at most 2147483647 ms (~24.8 days), the largest delay setTimeout supports")
       .default(0)
       .describe(
-        "Timeout in milliseconds for the entire body transfer from the origin server after headers have been received. 0 = no timeout (default, recommended for large blobs). Set a value only if you need a hard cap on total mirror duration.",
+        "Timeout in milliseconds for the entire body transfer from the origin server after headers have been received, however much progress it makes. 0 = no total limit (default); the transfer is still cut when no data arrives for bodyIdleTimeout ms. Set a value only if you need a hard cap on total mirror duration.",
       ),
   })
   .transform((v) => {

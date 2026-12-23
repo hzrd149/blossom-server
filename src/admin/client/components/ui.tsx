@@ -121,12 +121,21 @@ export function CopyButton(
   );
 }
 
-export function HashLink({ hash, length }: { hash: string; length?: number }) {
+export function HashLink(
+  { hash, length, newTab }: {
+    hash: string;
+    length?: number;
+    /** Open in a new tab, for links inside a dialog that should stay open. */
+    newTab?: boolean;
+  },
+) {
   return (
     <Link
       to={`/blobs/${hash}`}
       className="link link-hover font-mono text-sm"
       title={hash}
+      target={newTab ? "_blank" : undefined}
+      rel={newTab ? "noreferrer" : undefined}
     >
       {shortHash(hash, length)}
     </Link>

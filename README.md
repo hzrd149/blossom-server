@@ -14,7 +14,7 @@ hash. Built with [Deno 2](https://deno.com), [Hono](https://hono.dev), and [LibS
 - **BUD-09** — Blob reports (`PUT /report`) accepting NIP-56 kind:1984 events
 - **BUD-11** — Nostr-signed event authentication (kind 24242)
 - Zero-copy streaming uploads — no body buffering, SHA-256 computed in a dedicated worker pool
-- Content-addressed deduplication — re-uploading an existing hash skips the write
+- Content-addressed deduplication — re-uploading an existing hash skips the write; the body is hashed before ownership is granted
 - Configurable storage retention rules with MIME-type glob patterns and per-pubkey scoping
 - Automatic prune loop — expired blobs are removed on a configurable timer
 - Local filesystem and S3-compatible storage backends
@@ -197,9 +197,11 @@ Compose example and NixOS module enable this safeguard automatically; direct sou
 | `upload.maxSize`                  | `2147483648`     | Maximum upload size in bytes (2 GB)                                                                                    |
 | `upload.workers`                  | `0`              | Upload worker threads (0 = one per CPU core)                                                                           |
 | `upload.requirePubkeyInRule`      | `false`          | Reject uploads unless the uploader's pubkey appears in a storage rule                                                  |
+| `upload.bodyIdleTimeout`          | `60000`          | Timeout (ms) without request-body data before a `PUT /upload` or `PUT /media` is abandoned with `408`; 0 = no limit    |
 | `mirror.enabled`                  | `true`           | Enable `PUT /mirror` (BUD-04)                                                                                          |
 | `mirror.connectTimeout`           | `30000`          | Timeout (ms) to connect to the origin; 0 = no limit                                                                    |
-| `mirror.bodyTimeout`              | `0`              | Timeout (ms) for full body transfer from origin; 0 = no limit                                                          |
+| `mirror.bodyIdleTimeout`          | `60000`          | Timeout (ms) without body data from the origin before the mirror is abandoned with `502`; 0 = no limit                 |
+| `mirror.bodyTimeout`              | `0`              | Timeout (ms) for the full body transfer from the origin; 0 = no total limit                                            |
 | `delete.requireAuth`              | `true`           | Require Nostr auth for deletes                                                                                         |
 | `list.enabled`                    | `false`          | Enable `GET /list/:pubkey` (BUD-02); disabled by default                                                               |
 | `list.requireAuth`                | `false`          | Require Nostr auth for list requests                                                                                   |
@@ -330,7 +332,7 @@ Example event (before signing):
 | `HEAD`   | `/:sha256[.ext]` | Optional   | Same as GET without the body.                                                                                                                         |
 | `PUT`    | `/upload`        | Required\* | Upload a blob. `Content-Length` is required. Returns a `BlobDescriptor`.                                                                              |
 | `HEAD`   | `/upload`        | Required\* | Preflight check (BUD-06). Send `X-Content-Length`, `X-Content-Type`, `X-SHA-256` to verify the server will accept the upload before sending the body. |
-| `DELETE` | `/:sha256`       | Required\* | Delete a blob. The file is removed when the last owner deletes it.                                                                                    |
+| `DELETE` | `/:sha256`       | Required\* | Delete a blob. The file is removed when the last owner deletes it. Generated media thumbnails are only removed together with their parent blob.       |
 | `GET`    | `/list/:pubkey`  | Optional\* | List blobs uploaded by a pubkey. Disabled by default (`list.enabled: false`).                                                                         |
 
 ### Mirror Endpoint (BUD-04)
@@ -338,6 +340,9 @@ Example event (before signing):
 | Method | Path      | Auth       | Description                                                                                    |
 | ------ | --------- | ---------- | ---------------------------------------------------------------------------------------------- |
 | `PUT`  | `/mirror` | Required\* | Fetch a remote blob and store it locally. JSON body: `{ "url": "https://..." }`. SSRF-guarded. |
+
+An origin that sends no data for `mirror.bodyIdleTimeout` (default 60 s) is answered `502` with `X-Reason`, which frees the upload worker slot the mirror was
+holding.
 
 ### Media Endpoint (BUD-05)
 
@@ -474,14 +479,12 @@ deno fmt
 
 ## Migrating from the Legacy Node.js Server
 
-If you have an existing database from the original Node.js blossom-server, the migration script imports all blob metadata atomically:
+If you have an existing database from the original Node.js blossom-server, the migration runs by itself; there is no separate task to run. Start the server with
+`database.path` pointing at the legacy SQLite file (`deno task start`). Before the database is opened, the server detects the legacy schema, moves the file
+aside as a `<file>.bak` backup, and imports all blob metadata into a fresh database with the Deno server's schema, printing its progress.
 
-```sh
-deno task migrate-from-legacy
-```
-
-The script reads the legacy SQLite database, imports all records into the Deno server's schema, and performs an atomic file swap. Blob files on disk are left
-untouched.
+If the imported row counts do not match, the backup is restored and the server exits. A successful migration keeps the backup. Blob files on disk are left
+untouched. Remote databases (`database.url`) are never migrated.
 
 ## License
 

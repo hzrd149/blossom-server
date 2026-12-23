@@ -3,7 +3,7 @@ import { join } from "@std/path";
 import { npubEncode } from "nostr-tools/nip19";
 import { parseConfigText } from "../../src/config/loader.ts";
 import { initDb } from "../../src/db/client.ts";
-import { getBlob, insertBlob } from "../../src/db/blobs.ts";
+import { getBlob, insertBlob, insertBlobRecord, insertMediaThumbnail } from "../../src/db/blobs.ts";
 import { insertReport, listAllReports } from "../../src/db/reports.ts";
 import { buildApp } from "../../src/server.ts";
 import { createServerRuntime, stopServerRuntime } from "../../src/runtime.ts";
@@ -72,7 +72,7 @@ Deno.test("admin moderation: pubkey bans with keep and uniquely owned removal", 
     assertEquals((await invalid.json()).issues[0].path, "pubkey");
 
     const kept = await json("bans/pubkeys", "POST", { pubkey: npubEncode(user), reason: "spam", note: " noisy ", content: "keep" });
-    assertEquals(kept, { pubkey: user, removedOwnership: 0, deleted: [], banned: [] });
+    assertEquals(kept, { pubkey: user, removedOwnership: 0, deleted: [], banned: [], skipped: [], skippedCount: 0 });
     assert(runtime.moderation.isPubkeyBanned(user));
     const list = await json("bans/pubkeys?q=noisy");
     assertEquals(list.total, 1);
@@ -102,6 +102,85 @@ Deno.test("admin moderation: pubkey bans with keep and uniquely owned removal", 
     assert(!runtime.moderation.isPubkeyBanned(user));
     await json(`bans/pubkeys/${user}`, "DELETE", undefined, 404);
     await json("bans/pubkeys/xyz", "DELETE", undefined, 400);
+  } finally {
+    await cleanup();
+  }
+});
+
+Deno.test("admin moderation: user ban reports skipped shared blobs with their owners", async () => {
+  const { db, json, store, cleanup } = await setup();
+  try {
+    const user = "c".repeat(64), other = "d".repeat(64);
+    await store(h(1), [user]);
+    await store(h(2), [user, other]);
+
+    // The default scope leaves the shared blob available, and the result names it with its owners.
+    const removed = await json("bans/pubkeys", "POST", { pubkey: user, content: "remove" });
+    assertEquals(removed.deleted, [h(1)]);
+    assertEquals(removed.skippedCount, 1);
+    assertEquals(removed.skipped, [{ sha256: h(2), owners: [user, other], thumbnailOf: null, owned: true }]);
+    assertEquals(await getBlob(db, h(1)), null);
+    assert(await getBlob(db, h(2)), "the shared blob is kept");
+
+    // Re-running with scope "all" reaches it, so there is nothing left to report.
+    const all = await json("bans/pubkeys", "POST", { pubkey: user, content: "remove", scope: "all" });
+    assertEquals(all.deleted, [h(2)]);
+    assertEquals(all.skipped, []);
+    assertEquals(all.skippedCount, 0);
+    assertEquals(await getBlob(db, h(2)), null);
+  } finally {
+    await cleanup();
+  }
+});
+
+Deno.test("admin moderation: force-delete removes an unused generated thumbnail", async () => {
+  const { db, storage, json, store, cleanup } = await setup();
+  try {
+    const owner = "c".repeat(64), other = "d".repeat(64);
+    const [parent, thumb, otherParent, ownedThumb, sharedA, sharedB, sharedThumb] = [h(1), h(2), h(3), h(4), h(5), h(6), h(7)];
+    // One thumbnail per parent; a thumbnail may serve several parents. store() writes a file per hash, and
+    // generated thumbnails have a record but no owner.
+    const record = { size: 4, type: "image/png", uploaded: 1000, nip94: null };
+    await store(parent, [owner]);
+    await store(thumb, []);
+    await insertBlobRecord(db, { ...record, sha256: thumb });
+    await insertMediaThumbnail(db, parent, thumb);
+    await store(otherParent, [owner]);
+    await store(ownedThumb, [other]);
+    await insertMediaThumbnail(db, otherParent, ownedThumb);
+    // sharedThumb serves sharedA and sharedB.
+    await store(sharedA, [owner]);
+    await store(sharedB, [other]);
+    await store(sharedThumb, []);
+    await insertBlobRecord(db, { ...record, sha256: sharedThumb });
+    await insertMediaThumbnail(db, sharedA, sharedThumb);
+    await insertMediaThumbnail(db, sharedB, sharedThumb);
+
+    // A thumbnail nothing else uses goes with its parent; one with an owner or another stored parent stays.
+    assertEquals(await json(`blobs/${parent}`, "DELETE"), { success: true });
+    for (const hash of [parent, thumb]) {
+      assertEquals(await getBlob(db, hash), null, hash);
+      assertEquals(await storage.has(hash, "png"), false, hash);
+    }
+    for (const hash of [ownedThumb, otherParent, sharedThumb, sharedA, sharedB]) {
+      assert(await getBlob(db, hash), hash);
+      assert(await storage.has(hash, "png"), hash);
+    }
+    // A hash without a record still succeeds.
+    assertEquals(await json(`blobs/${h(99)}`, "DELETE"), { success: true });
+
+    // Legacy user-content deletion inherits the rule and keeps counting owned blobs only.
+    assertEquals(await json(`users/${owner}`, "DELETE"), { success: true, deleted: 2 });
+    for (const hash of [otherParent, sharedA]) assertEquals(await getBlob(db, hash), null, hash);
+    for (const hash of [ownedThumb, sharedThumb]) {
+      assert(await getBlob(db, hash), hash);
+      assert(await storage.has(hash, "png"), hash);
+    }
+    // The last stored parent takes the shared thumbnail with it.
+    assertEquals(await json(`blobs/${sharedB}`, "DELETE"), { success: true });
+    assertEquals(await getBlob(db, sharedThumb), null);
+    assertEquals(await storage.has(sharedThumb, "png"), false);
+    assertEquals((await db.execute("SELECT COUNT(*) FROM blobs")).rows[0][0], 1, "only the owned thumbnail is left");
   } finally {
     await cleanup();
   }

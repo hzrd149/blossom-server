@@ -64,6 +64,16 @@ export async function hasBlob(db: Client, sha256: string): Promise<boolean> {
 
 /**
  * Insert blob metadata (ignored if it exists) and grant ownership to a pubkey.
+ *
+ * Ownership contract: `accessed` never moves backwards. It is written as the
+ * later of the stored timestamp and `blob.uploaded`, so pass a fresh record
+ * (`uploaded: now`) for a verified full upload to refresh last access, and the
+ * stored record for a dedup grant to leave it untouched. `blobs` stays
+ * `INSERT OR IGNORE`, so `blob.uploaded` never rewrites first-upload time.
+ *
+ * No owner row is created for a blob currently linked as a thumbnail: its
+ * bytes are public, so possessing them proves nothing about having uploaded it.
+ *
  * `ownerUploaded` is when this pubkey gained ownership; for dedup grants on an
  * existing blob it must be the current time, not the blob's first upload time.
  */
@@ -86,11 +96,13 @@ export async function insertBlob(
         ],
       },
       {
-        sql: `INSERT OR IGNORE INTO owners (blob, pubkey, uploaded) VALUES (?, ?, ?)`,
-        args: [blob.sha256, uploaderPubkey, ownerUploaded],
+        sql: `INSERT OR IGNORE INTO owners (blob, pubkey, uploaded)
+              SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM media_thumbnails mt WHERE mt.thumbnail_sha256 = ?)`,
+        args: [blob.sha256, uploaderPubkey, ownerUploaded, blob.sha256],
       },
       {
-        sql: `INSERT OR REPLACE INTO accessed (blob, timestamp) VALUES (?, ?)`,
+        sql: `INSERT INTO accessed (blob, timestamp) VALUES (?, ?)
+              ON CONFLICT(blob) DO UPDATE SET timestamp = MAX(timestamp, excluded.timestamp)`,
         args: [blob.sha256, blob.uploaded],
       },
     ],
@@ -115,7 +127,8 @@ export async function insertBlobRecord(
         ],
       },
       {
-        sql: `INSERT OR REPLACE INTO accessed (blob, timestamp) VALUES (?, ?)`,
+        sql: `INSERT INTO accessed (blob, timestamp) VALUES (?, ?)
+              ON CONFLICT(blob) DO UPDATE SET timestamp = MAX(timestamp, excluded.timestamp)`,
         args: [blob.sha256, blob.uploaded],
       },
     ],
@@ -335,6 +348,18 @@ export async function getMediaThumbnailsForParent(
   }));
 }
 
+/** True when the hash is the generated thumbnail of a stored (non-deleted) parent blob. */
+export async function isThumbnailOfStoredBlob(db: Client, sha256: string): Promise<boolean> {
+  const rs = await db.execute({
+    sql: `SELECT EXISTS (
+            SELECT 1 FROM media_thumbnails mt
+            JOIN blobs p ON p.sha256 = mt.parent_sha256
+            WHERE mt.thumbnail_sha256 = ?)`,
+    args: [sha256],
+  });
+  return Number(rs.rows[0][0]) === 1;
+}
+
 /** Check whether a pubkey is an owner of a blob. */
 export async function isOwner(
   db: Client,
@@ -362,6 +387,34 @@ export type PruneSource = "accessed" | "uploaded";
 export interface PruneCursor {
   timestamp: number;
   sha256: string;
+}
+
+/** What a prune recheck compares its scanned candidate with: the stored type, the first upload and the last access. */
+export interface BlobRetention {
+  type: string | null;
+  uploaded: number;
+  /** Unix timestamp from the accessed table, or null if the blob has never been accessed. */
+  accessed: number | null;
+}
+
+/** Fresh retention fields for one stored blob, read in one statement. Null when no row is stored. */
+export async function getBlobRetention(
+  db: Client,
+  sha256: string,
+): Promise<BlobRetention | null> {
+  const rs = await db.execute({
+    sql: `SELECT b.type, b.uploaded, a.timestamp
+          FROM blobs b LEFT JOIN accessed a ON a.blob = b.sha256
+          WHERE b.sha256 = ?`,
+    args: [sha256],
+  });
+  const row = rs.rows[0];
+  if (!row) return null;
+  return {
+    type: row[0] as string | null,
+    uploaded: row[1] as number,
+    accessed: row[2] as number | null,
+  };
 }
 
 export async function getBlobsForPrune(

@@ -2,11 +2,21 @@ import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import type { Client } from "@libsql/client";
 import { initDb } from "../../src/db/client.ts";
-import { getBlob, getBlobsForPrune, getMediaThumbnailsForParent, getOwnerlessBlobCandidates, insertBlob, insertMediaThumbnail } from "../../src/db/blobs.ts";
+import {
+  getBlob,
+  getBlobsForPrune,
+  getMediaThumbnailsForParent,
+  getOwnerlessBlobCandidates,
+  insertBlob,
+  insertBlobRecord,
+  insertMediaThumbnail,
+  touchBlob,
+} from "../../src/db/blobs.ts";
 import type { StorageRule } from "../../src/config/schema.ts";
 import { createPruneState, pruneStorage } from "../../src/prune/prune.ts";
 import type { IBlobStorage } from "../../src/storage/interface.ts";
 import { OperationMetrics } from "../../src/metrics/operations.ts";
+import { withBlobLock } from "../../src/storage/blob-lock.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
 import { insertReport, listAllReports } from "../../src/db/reports.ts";
 import { dismissReport } from "../../src/db/admin.ts";
@@ -61,6 +71,64 @@ for (const ownerless of [false, true]) {
   });
 }
 
+Deno.test("pruning holds parent and thumbnail leases until both records are gone", async () => {
+  await withDb(async (db) => {
+    await seed(db, 2, 30 * DAY);
+    await insertMediaThumbnail(db, sha(0), sha(1));
+    const storage = recordingStorage();
+    const reads: Promise<boolean>[] = [];
+    storage.remove = (hash) => {
+      // Queue the same lookup a deduplicating upload makes while storage cleanup is in progress.
+      reads.push(withBlobLock(db, hash, async () => Boolean(await getBlob(db, hash))));
+      return Promise.resolve(true);
+    };
+    await pruneStorage(db, storage, [{ type: "*", expiration: "1 week" }], false);
+    assertEquals(await Promise.all(reads), [false, false]);
+  });
+});
+
+/** A store of two expired blobs whose second one is read while the first one is being removed, so after both were selected. */
+async function withReadAfterScan(accessed: boolean, fn: (db: Client, storage: IBlobStorage, touched: () => boolean) => Promise<void>) {
+  await withDb(async (db) => {
+    await seed(db, 2, 30 * DAY, { accessed });
+    const storage = recordingStorage();
+    const remove = storage.remove;
+    let read = false;
+    storage.remove = (hash, ext) => {
+      // The first removal runs under the lease, after the scan selected both blobs: the other one is read now.
+      if (!read) {
+        read = true;
+        return touchBlob(db, sha(1), Math.floor(Date.now() / 1000)).then(() => remove(hash, ext));
+      }
+      return remove(hash, ext);
+    };
+    await fn(db, storage, () => read);
+  });
+}
+
+for (const accessed of [true, false]) {
+  Deno.test(`prune keeps a candidate ${accessed ? "last accessed" : "uploaded"} 30 days ago that is read after the scan`, async () => {
+    await withReadAfterScan(accessed, async (db, storage, read) => {
+      const rules: StorageRule[] = [{ type: "*", expiration: "1 week" }];
+      assertEquals(await pruneStorage(db, storage, rules, false), { deleted: 1, errors: 0 });
+      assertEquals(read(), true);
+      assertEquals(await blobHashes(db), [sha(1)]);
+
+      // The read is what keeps it: a later cycle, selecting it afresh, finds it recent.
+      assertEquals(await pruneStorage(db, storage, rules, false), { deleted: 0, errors: 0 });
+      assertEquals(await blobHashes(db), [sha(1)]);
+    });
+  });
+}
+
+Deno.test("prune still removes a candidate read after the scan under upload-based retention", async () => {
+  await withReadAfterScan(true, async (db, storage, read) => {
+    assertEquals(await pruneStorage(db, storage, [{ type: "*", expiration: "1 week", basis: "uploaded" }], false), { deleted: 2, errors: 0 });
+    assertEquals(read(), true);
+    assertEquals(await blobHashes(db), []);
+  });
+});
+
 Deno.test("pruneStorage preserves thumbnail links on storage failure and retries missing parent files", async () => {
   await withDb(async (db) => {
     await seed(db, 2, 30 * DAY);
@@ -90,6 +158,28 @@ Deno.test("pruneStorage preserves thumbnail links on storage failure and retries
   });
 });
 
+Deno.test("prune skips a linked ownerless thumbnail for rule expiry and ownerless cleanup", async () => {
+  await withDb(async (db) => {
+    const now = Math.floor(Date.now() / 1000);
+
+    // Fresh owned parent with an old ownerless linked thumbnail — the state the
+    // DELETE guard leaves behind when a claimant removes their owners row.
+    await insertBlob(db, { sha256: sha(0), size: 10, type: "image/png", uploaded: now, nip94: null }, "f".repeat(64));
+    await insertBlobRecord(db, { sha256: sha(1), size: 10, type: "image/webp", uploaded: now - 30 * DAY, nip94: null });
+    await insertMediaThumbnail(db, sha(0), sha(1));
+
+    // Rule expiry skips the linked thumbnail; ownerless cleanup refuses it while the link exists.
+    assertEquals(await pruneStorage(db, recordingStorage(), [{ type: "*", expiration: "1 week" }], true), { deleted: 0, errors: 0 });
+    assertEquals((await getBlob(db, sha(1)))?.sha256, sha(1));
+
+    // Once the link row is gone and no owner remains, ownerless cleanup collects it.
+    await db.execute({ sql: "DELETE FROM media_thumbnails WHERE parent_sha256 = ?", args: [sha(0)] });
+    await db.execute("DELETE FROM owners");
+    assertEquals(await pruneStorage(db, recordingStorage(), [], true), { deleted: 2, errors: 0 });
+    assertEquals(await getBlob(db, sha(1)), null);
+  });
+});
+
 for (const basis of [undefined, "accessed", "uploaded"] as const) {
   Deno.test(`pruneStorage respects ${basis ?? "legacy"} basis with recent access and never-accessed blobs`, async () => {
     await withDb(async (db) => {
@@ -114,6 +204,45 @@ Deno.test("upload-based retention is not extended by repeat uploads from another
     const result = await pruneStorage(db, recordingStorage(), [{ type: "*", expiration: "1 week", basis: "uploaded" }], false);
     assertEquals(result, { deleted: 1, errors: 0 });
     assertEquals(await blobHashes(db), []);
+  });
+});
+
+Deno.test("access-based retention is not shortened by a dedup grant from another owner", async () => {
+  await withDb(async (db) => {
+    await seed(db, 1, 30 * DAY);
+    const now = Math.floor(Date.now() / 1000);
+    await db.execute({ sql: "UPDATE accessed SET timestamp = ?", args: [now] });
+    const original = (await getBlob(db, sha(0)))!;
+    await insertBlob(db, original, "a".repeat(64));
+    assertEquals(await getBlobsForPrune(db, now - 7 * DAY, 1000, "accessed"), []);
+    assertEquals(await pruneStorage(db, recordingStorage(), [{ type: "*", expiration: "1 week" }], false), { deleted: 0, errors: 0 });
+    assertEquals(await blobHashes(db), [sha(0)]);
+  });
+});
+
+Deno.test("a full re-upload still refreshes the accessed basis", async () => {
+  await withDb(async (db) => {
+    await seed(db, 1, 30 * DAY);
+    const now = Math.floor(Date.now() / 1000);
+    const original = (await getBlob(db, sha(0)))!;
+    await insertBlob(db, { ...original, uploaded: now }, "a".repeat(64));
+    assertEquals(await getBlobsForPrune(db, now - 7 * DAY, 1000, "accessed"), []);
+    assertEquals((await getBlob(db, sha(0)))!.uploaded, original.uploaded);
+  });
+});
+
+Deno.test("insertBlob never grants ownership of a linked thumbnail", async () => {
+  await withDb(async (db) => {
+    await seed(db, 2, HOUR);
+    await insertMediaThumbnail(db, sha(0), sha(1));
+    await insertBlob(db, (await getBlob(db, sha(1)))!, "a".repeat(64));
+    await insertBlob(db, (await getBlob(db, sha(0)))!, "a".repeat(64));
+
+    // The thumbnail keeps its only owner; the unlinked parent gains the new one.
+    const thumbnailOwners = await db.execute({ sql: "SELECT pubkey FROM owners WHERE blob = ?", args: [sha(1)] });
+    assertEquals(thumbnailOwners.rows.map((row) => row[0]), ["f".repeat(64)]);
+    const parentOwners = await db.execute({ sql: "SELECT pubkey FROM owners WHERE blob = ? ORDER BY pubkey", args: [sha(0)] });
+    assertEquals(parentOwners.rows.map((row) => row[0]), ["a".repeat(64), "f".repeat(64)]);
   });
 });
 

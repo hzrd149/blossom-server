@@ -9,10 +9,10 @@ import type { Client } from "@libsql/client";
 import * as blobs from "../blobs.ts";
 import type { BlobRecord } from "../blobs.ts";
 import * as bans from "./bans.ts";
-import type { BannedBlobRecord, BannedPubkeyRecord, ListedBannedBlobRecord, Page, PageQuery } from "./bans.ts";
+import type { BannedBlobRecord, BannedPubkeyRecord, ListedBannedBlobRecord, Page, PageQuery, UserContent } from "./bans.ts";
 
 export type { BlobRecord } from "../blobs.ts";
-export type { BannedBlobRecord, BannedPubkeyRecord, ListedBannedBlobRecord, Page, PageQuery } from "./bans.ts";
+export type { BannedBlobRecord, BannedPubkeyRecord, ListedBannedBlobRecord, Page, PageQuery, SkippedBlobRecord, UserContent } from "./bans.ts";
 
 export interface ModerationDatabase {
   // --- Pubkey bans ---
@@ -26,7 +26,8 @@ export interface ModerationDatabase {
   listBannedPubkeys(query: PageQuery): Promise<Page<BannedPubkeyRecord>>;
   /** Hashes of every blob the pubkey owns. */
   listOwnedBlobHashes(pubkey: string): Promise<string[]>;
-  listUserContentHashes(pubkey: string, scope: "unique" | "all"): Promise<string[]>;
+  /** Owned blobs in scope with the thumbnails that follow them, and the blobs the scope left available (first 500). */
+  listUserContent(pubkey: string, scope: "unique" | "all"): Promise<UserContent>;
   listStoredBannedHashes(limit: number): Promise<string[]>;
   /** Remove a pubkey's ownership from the given blobs and return those left with no owners (thumbnails of other blobs excepted). */
   removeOwnershipReturningOrphans(pubkey: string, hashes: readonly string[]): Promise<string[]>;
@@ -63,7 +64,7 @@ export function createModerationDatabase(db: Client): ModerationDatabase {
     deleteBannedPubkey: (pubkey) => bans.deleteBannedPubkey(db, pubkey),
     listBannedPubkeys: (query) => bans.listBannedPubkeys(db, query),
     listOwnedBlobHashes: (pubkey) => bans.listOwnedBlobHashes(db, pubkey),
-    listUserContentHashes: (pubkey, scope) => bans.listUserContentHashes(db, pubkey, scope),
+    listUserContent: (pubkey, scope) => bans.listUserContent(db, pubkey, scope),
     listStoredBannedHashes: (limit) => bans.listStoredBannedHashes(db, limit),
     removeOwnershipReturningOrphans: (pubkey, hashes) => bans.removeOwnershipReturningOrphans(db, pubkey, hashes),
 

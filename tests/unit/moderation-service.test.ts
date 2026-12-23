@@ -5,6 +5,7 @@ import { runMigrations } from "../../src/db/client.ts";
 import { insertBlob, insertBlobRecord, insertMediaDerivative, insertMediaThumbnail, listBlobsByPubkey } from "../../src/db/blobs.ts";
 import { insertReport, listAllReports } from "../../src/db/reports.ts";
 import { dismissReport } from "../../src/db/admin.ts";
+import type { SkippedBlobRecord } from "../../src/db/moderation/bans.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
 import { ModerationInputError, ModerationService } from "../../src/moderation/service.ts";
 import { BanPubkeyBodySchema } from "../../src/admin/contracts/moderation.ts";
@@ -12,8 +13,11 @@ import { pruneStorage } from "../../src/prune/prune.ts";
 
 const P1 = "1".repeat(64);
 const P2 = "2".repeat(64);
+const P3 = "3".repeat(64);
 
 const h = (n: number) => n.toString(16).padStart(64, "0");
+
+const byHash = (rows: readonly SkippedBlobRecord[]) => [...rows].sort((a, b) => a.sha256.localeCompare(b.sha256));
 
 interface Ctx {
   db: Client;
@@ -138,7 +142,7 @@ Deno.test("pubkey ban with keep leaves content and persists across init", async 
   await withService(async (ctx) => {
     await store(ctx, h(1), [P1]);
     const result = await ctx.service.banPubkey({ pubkey: P1, reason: "spam", note: " noisy ", content: "keep" });
-    assertEquals(result, { pubkey: P1, removedOwnership: 0, deleted: [], banned: [] });
+    assertEquals(result, { pubkey: P1, removedOwnership: 0, deleted: [], banned: [], skipped: [], skippedCount: 0 });
     assert(ctx.service.isPubkeyBanned(P1));
     assertEquals(await exists(ctx, h(1)), { row: true, file: true });
     assertEquals((await ctx.service.getBannedPubkey(P1))?.note, "noisy");
@@ -168,6 +172,86 @@ Deno.test("pubkey ban with remove deletes only uniquely owned content by default
     assertEquals(await exists(ctx, h(2)), { row: true, file: true });
     const owners = (await ctx.db.execute({ sql: "SELECT pubkey FROM owners WHERE blob = ?", args: [h(2)] })).rows.map((r) => r[0]);
     assertEquals(owners, [P1, P2]);
+  });
+});
+
+/**
+ * One thumbnail per parent. P1 owns h(1), h(2), h(7) and h(20); P2 shares h(2) and owns h(9) and
+ * h(21); P3 owns h(5).
+ */
+async function storeSharedContent(ctx: Ctx) {
+  // h(4) is the ownerless thumbnail of h(1).
+  await store(ctx, h(1), [P1]);
+  await store(ctx, h(4), []);
+  await insertMediaThumbnail(ctx.db, h(1), h(4));
+  // h(5) is the thumbnail of the shared h(2), and P3 owns it directly.
+  await store(ctx, h(2), [P1, P2]);
+  await store(ctx, h(5), [P3]);
+  await insertMediaThumbnail(ctx.db, h(2), h(5));
+  // h(8) is the thumbnail of h(7) and also serves h(9), which P1 does not own.
+  await store(ctx, h(7), [P1]);
+  await store(ctx, h(8), []);
+  await insertMediaThumbnail(ctx.db, h(7), h(8));
+  await store(ctx, h(9), [P2]);
+  await insertMediaThumbnail(ctx.db, h(9), h(8));
+  // h(20) is owned by P1 and is the thumbnail of h(21), which P2 owns.
+  await store(ctx, h(20), [P1]);
+  await store(ctx, h(21), [P2]);
+  await insertMediaThumbnail(ctx.db, h(21), h(20));
+}
+
+for (const content of ["ban", "remove"] as const) {
+  Deno.test(`pubkey ban with ${content} reports what unique leaves available, with owners`, async () => {
+    await withService(async (ctx) => {
+      await storeSharedContent(ctx);
+      const result = await ctx.service.banPubkey({ pubkey: P1, content });
+      assertEquals((content === "remove" ? result.deleted : result.banned).sort(), [h(1), h(4), h(7)]);
+      assertEquals(result.skippedCount, 3);
+      assertEquals(byHash(result.skipped), [
+        { sha256: h(2), owners: [P1, P2], thumbnailOf: null, owned: true },
+        { sha256: h(8), owners: [], thumbnailOf: h(7), owned: false },
+        { sha256: h(20), owners: [P1], thumbnailOf: h(21), owned: true },
+      ]);
+      // Skipped blobs stay stored, served, and owned; the ban does not reach them.
+      for (const hash of [h(2), h(5), h(8), h(9), h(20), h(21)]) {
+        assertEquals(await exists(ctx, hash), { row: true, file: true }, hash);
+        assertEquals(await ctx.service.isHashBanned(hash), false, hash);
+      }
+      const owners = (await ctx.db.execute({ sql: "SELECT pubkey FROM owners WHERE blob = ?", args: [h(2)] })).rows.map((r) => r[0]);
+      assertEquals(owners, [P1, P2]);
+    });
+  });
+
+  Deno.test(`pubkey ban with ${content} and scope all reports only thumbnails owned by others`, async () => {
+    await withService(async (ctx) => {
+      await storeSharedContent(ctx);
+      const result = await ctx.service.banPubkey({ pubkey: P1, content, scope: "all" });
+      // Shared blobs follow; so does h(20), which P1 owns as a blob although it is h(21)'s thumbnail.
+      assertEquals((content === "remove" ? result.deleted : result.banned).sort(), [h(1), h(2), h(4), h(7), h(20)]);
+      // A thumbnail owned by another key, or serving an unaffected parent, stays available under every scope.
+      assertEquals(result.skippedCount, 2);
+      assertEquals(byHash(result.skipped), [
+        { sha256: h(5), owners: [P3], thumbnailOf: h(2), owned: false },
+        { sha256: h(8), owners: [], thumbnailOf: h(7), owned: false },
+      ]);
+      for (const hash of [h(5), h(8), h(9), h(21)]) {
+        assertEquals(await exists(ctx, hash), { row: true, file: true }, hash);
+        assertEquals(await ctx.service.isHashBanned(hash), false, hash);
+      }
+      assertEquals(await exists(ctx, h(20)), { row: content === "ban", file: content === "ban" });
+    });
+  });
+}
+
+Deno.test("skipped list is capped and the count is exact", async () => {
+  await withService(async (ctx) => {
+    for (let i = 1; i <= 505; i++) await store(ctx, h(i), [P1, P2]);
+    const result = await ctx.service.banPubkey({ pubkey: P1, content: "remove" });
+    assertEquals(result.deleted, []);
+    assertEquals(result.skipped.length, 500);
+    assertEquals(new Set(result.skipped.map((row) => row.sha256)).size, 500);
+    assertEquals(result.skippedCount, 505);
+    assertEquals(Number((await ctx.db.execute("SELECT COUNT(*) FROM blobs")).rows[0][0]), 505);
   });
 });
 

@@ -1,5 +1,27 @@
 # blossom-server
 
+## 6.5.2 - 2026-12-23
+
+### Patch Changes
+
+- Keep a blob's last-access time from moving backwards when another owner re-uploads or mirrors it through `PUT /upload`, `PUT /mirror`, or `PUT /media`, so
+  `basis: accessed` retention rules no longer prune recently read blobs.
+- Require `PUT /upload` with `X-SHA-256` to send the blob's bytes before granting ownership of a stored blob, answering `409` when the body's size or hash does
+  not match, and stop granting ownership of generated thumbnails.
+- `DELETE /:sha256` no longer removes a generated media thumbnail's file while its parent blob is still stored; thumbnails are removed together with their
+  parent, as documented.
+- Store a blob's bytes once per SHA-256: re-uploading them through `PUT /upload` or `/media` with a different `Content-Type` no longer leaves a second file that
+  `DELETE`, pruning, and moderation cannot remove, answers `200` with the stored descriptor, and a reused thumbnail's `thumb` URL now carries the stored type.
+- Report the shared blobs and thumbnails that a `unique` admin user ban leaves available, with their owners, in the `POST /admin/api/bans/pubkeys` result and
+  the ban dialog, so co-owners added by any key cannot silently keep content online.
+- Delete a blob's unused generated thumbnails with admin blob deletion and user-content deletion (`DELETE /admin/api/blobs/:sha256`,
+  `DELETE /admin/api/users/:pubkey`).
+- Cut a `PUT /mirror` whose origin sends no data for `mirror.bodyIdleTimeout` (new, default 60 s) or exceeds `mirror.bodyTimeout`, end a mirror whose client
+  disconnects, and abandon a `PUT /upload` or `PUT /media` body stalled for `upload.bodyIdleTimeout` (new, default 60 s) with `408`, so none of them holds an
+  upload worker slot for as long as its connection stays open.
+- Keep a blob that was read or re-uploaded after the retention scan selected it, and stop a simultaneous `DELETE` or prune from leaving a blob record without
+  its file during `PUT /mirror` and `PUT /media`.
+
 ## 6.5.1 - 2026-12-21
 
 ### Patch Changes

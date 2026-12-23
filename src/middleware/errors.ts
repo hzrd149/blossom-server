@@ -11,6 +11,7 @@ export function errorResponse(
     | 401
     | 403
     | 404
+    | 408
     | 409
     | 411
     | 413
