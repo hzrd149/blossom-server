@@ -1,6 +1,6 @@
 # blossom-server
 
-## Unreleased
+## 6.5.2 - 2026-12-23
 
 ### Patch Changes
 
